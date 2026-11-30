@@ -1,71 +1,62 @@
 
-#importing python files for the RAG system
+# importing python files for the RAG system
 from text_processing import processDocument
 from vectorstore import QdrantRAGConfig, QdrantRAGSystem
+from logger import get_logger
 
-#importing other necessary python modules
 
-import math
+
+# importing other necessary python modules
 import torch.nn.functional as F
 import json
 import hashlib
 from datetime import datetime
-from logging import config
 from typing import Dict, List, Optional, Any, Tuple
-from dataclasses import dataclass, field
-from enum import Enum
+from dataclasses import dataclass
 import pandas as pd
 import torch
 from pathlib import Path
 import logging
-import re
 import threading
-import random
 import time
 import os
-import numpy as np
 import gc
-import pickle
-from collections import defaultdict
 import fasttext
 from transformers import LogitsProcessor, LogitsProcessorList
 os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
-from pydantic import Field
 from pathlib import Path
-from docling.document_converter import DocumentConverter
-from docling.datamodel.pipeline_options import PdfPipelineOptions
-from docling.document_converter import PdfFormatOption
-from docling.datamodel.base_models import InputFormat
 from transformers import AutoTokenizer
-lang_model = fasttext.load_model("lid.176.bin")
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_huggingface import HuggingFacePipeline
 from langchain_core.documents import Document
 from typing import Set
-from langchain_community.cache import InMemoryCache
 from transformers import AutoTokenizer, AutoModelForCausalLM, pipeline
-import langchain
-from langdetect import detect
 from transformers import BitsAndBytesConfig
 from transformers import GenerationConfig
-from datasets import Dataset
-# Enable caching
-langchain.llm_cache = InMemoryCache()
-# Setup logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from huggingface_hub import login
 
-# ============ Enhanced Configuration ============
+#hugging face token for downloading the models from hugging face hub
+login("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")
+
+# Setup logging
+logger = get_logger("main", "main.log")
+
+# loading the fasttext language detection model, which is already downloaded through dockerfile
+lang_model = fasttext.load_model("lid.176.ftz")
+
+
+# ============ Configuration ============
 @dataclass
 class AdvancedRAGConfig:
+
     """
     RAG system constants and settings are defined here.
     This includes model IDs, chunking parameters, retrieval settings, Qdrant connection info, LLM generation parameters, system settings, and feature flags.
     """
 
 
-    EMBED_MODEL_ID: str = "BAAI/bge-m3"
-    LLM_MODEL_ID:str = "Qwen/Qwen3-30B-A3B"
+    EMBED_MODEL_ID: str = "BAAI/bge-small-en-v1.5"
+    LLM_MODEL_ID:str = "Qwen/Qwen2.5-0.5B-Instruct"
     RERANKER_MODEL_ID:str = "Qwen/Qwen3-Reranker-4B"
 
 
@@ -79,9 +70,6 @@ class AdvancedRAGConfig:
     RERANK_MAXLENGTH: int = 1024
 
     # Qdrant settings
-    QDRANT_HOST: str = "localhost"
-    QDRANT_PORT: int = 6333
-    QDRANT_PATH: str = "./qdrant_data"  # For local storage
     COLLECTION_NAME: str = "machine_manuals"
 
     # LLM settings
@@ -98,8 +86,8 @@ class AdvancedRAGConfig:
     USE_QDRANT:bool = True
     BATCH_SIZE: int = 12
     MAX_WORKERS: int = 4
-    CACHE_DIR: str = "./cache"
-    LOG_DIR: str = "./logs"
+    CACHE_DIR: str = "/app/output/cache" #the path where kubernetes use pvc to store python outputs
+    REPORT_DIR: str = "/app/output/reports"
 
     # Feature flags
     USE_HYBRID_SEARCH: bool = True
@@ -118,13 +106,16 @@ class IndexCacheManager:
     """
     Manages caching of vector store index to avoid reprocessing unchanged documents.
     store the number of files, their names, sizes, modification times, and hashes in a manifest file.
+
     """
 
     def __init__(self, cache_dir: str):
         self.cache_dir = Path(cache_dir)
 
         self.manifest_file = self.cache_dir / f"index_manifest.json"
+        logger.info(f"IndexCacheManager initialized with cache directory: {self.cache_dir}")
         self.chunks_file = self.cache_dir / f"processed_chunks.json"
+        logger.info(f"Processed chunks will be cached at: {self.chunks_file}")
 
         # Ensure directories exist
     
@@ -293,7 +284,6 @@ class IndexCacheManager:
         self._save_manifest(files_info, config_hash)
 
 
-
 class ChineseBanLogitsProcessor(LogitsProcessor):
     """
     Bans ALL Chinese character tokens from generation.
@@ -326,7 +316,7 @@ class ChineseBanLogitsProcessor(LogitsProcessor):
                 if c in tok_stripped:
                     matches.append(tid)
             if matches:
-                print(f"WARNING: '{c}' found in banned tokens: {matches[:5]}")
+                logger.warning(f" '{c}' found in banned tokens: {matches[:5]}")
 
         logger.info(f"Banned tokens: {len(self.banned_token_ids)}")
 
@@ -511,7 +501,7 @@ Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, padding_side="left")
         self.model = AutoModelForCausalLM.from_pretrained(
                 model_name,
-                torch_dtype=torch.float16,
+                dtype=torch.float16,
                 device_map= "auto",  # loads directly onto GPU,
             ).eval()
 
@@ -646,23 +636,23 @@ Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n
 class RAGMonitor:
     """Monitor and evaluate RAG system performance"""
 
-    def __init__(self, log_dir: str = "./logs"):
+    def __init__(self, log_dir: str):
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(exist_ok=True)
         self.metrics = []
         self.report = {}
 
-    def log_query(self, query: str, answer: str, retrieved_docs: List[Document],
+    def log_query(self, session_id: str, query: str, answer: str, retrieved_docs: List[Document],
                   latency: float, metadata: Dict = None):
         """Log query and response details"""
 
-        contexts = [doc.page_content for doc in retrieved_docs] if retrieved_docs else []
+        #contexts = [doc.page_content for doc in retrieved_docs] if retrieved_docs else []
 
         log_entry = {
             "timestamp": datetime.now().isoformat(),
+            "session_id": session_id,
             "query": query,
             "answer": answer,
-            "contexts": contexts,  # Added for RAGAS
             "num_retrieved": len(retrieved_docs),
             "latency": latency,
             "metadata": metadata or {},
@@ -673,17 +663,22 @@ class RAGMonitor:
 
 
 
-    def update_last_entry_correctness(self, correctness: str) -> bool:
+    def update_last_entry_correctness(self, session_id: str, correctness: str) -> bool:
         """Update correctness of last entry"""
         if not self.metrics:
             logger.warning("No metrics to update")
             return False
+        
+        # Find the last entry for the given session_id
+        for metric in reversed(self.metrics):
+            if metric["session_id"] == session_id:
+                # Update in memory
+                metric['answer_correctness'] = correctness
+                logger.info(f"Updated last entry with correctness: {correctness}")
+                return True
 
-        # Update in memory
-        self.metrics[-1]['answer_correctness'] = correctness
-
-        logger.info(f"Updated last entry with correctness: {correctness}")
-        return True
+        logger.warning(f"No entry found for session_id: {session_id}")
+        return False
 
     def generate_and_write_report(self) -> dict:
         """Generate performance report and also write the final metric list to a file"""
@@ -740,60 +735,78 @@ class SimpleChatHistory:
     """Chat history that stores Q&A pairs and tracks machine context."""
 
     def __init__(self):
-        self.history: List[Dict[str, str]] = []
-        self.pending_question: Optional[str] = None
-        self.current_machine_context: Optional[str] = None
-        self.original_machine_name: Optional[str] = None
+        self.history: Dict[str, List[Dict[str, str]]] = {}  # session_id -> list of exchanges
+        self.pending_question: Dict[str,str] = {}           # session_id -> pending question
+        self.current_machine_context: Dict[str, str] = {}  # session_id -> machine context
 
-    def add_exchange(self, question: str, answer: str, machine_context: Optional[str] = None):
+    def add_exchange(self, session_id:str, question: str, answer: str, machine_context: Optional[str] = None):
         """Add a Q&A exchange to history and update machine context"""
-        self.history.append({
+        if session_id not in self.history:
+            self.history[session_id] = []
+        self.history[session_id].append({
             "question": question.strip(),
-            "answer": answer.strip(),
-            "machine": machine_context
+            "answer": answer.strip()
         })
 
+        logger.info(f"Added exchange for session {self.history}")
 
         if machine_context:
-            self.current_machine_context = machine_context
+            self.current_machine_context[session_id] = machine_context
+            logger.info(f"Updated machine context for session {self.current_machine_context}")
 
-    def set_pending_question(self, question: str):
+    def set_machine_context(self, session_id: str, machine_context: str):
+        """Set or update the current machine context for a session"""
+        self.current_machine_context[session_id] = machine_context.strip()
+        logger.info(f"Set machine context for session {self.current_machine_context}")
+
+    def get_machine_context(self, session_id: str) -> Optional[str]:
+        """Get the current machine context for a session"""
+        return self.current_machine_context.get(session_id)
+
+    
+
+    def set_pending_question(self, question: str, session_id: str):
         """Store a question that needs machine clarification"""
-        self.pending_question = question.strip()
+        self.pending_question[session_id] = question.strip()
+        logger.info(f"Set pending question for session {self.pending_question}")
 
-    def get_pending_question(self) -> Optional[str]:
+    def get_pending_question(self, session_id: str) -> Optional[str]:
         """Get and clear the pending question"""
-        question = self.pending_question
-        self.pending_question = None
+        question = self.pending_question.get(session_id)
+        self.pending_question[session_id] = None
         return question
 
-    def has_pending_question(self) -> bool:
+    def has_pending_question(self, session_id: str) -> bool:
         """Check if there's a pending question"""
-        return self.pending_question is not None
+        if session_id in self.pending_question and self.pending_question[session_id]:
+            return True
+        return False
 
-
-    def get_history_string(self) -> str:
+    def get_history_string(self, session_id: str) -> str:
         """Get formatted history string for prompt"""
-        if not self.history:
+        if session_id not in self.history:
             return "No previous conversation."
 
         formatted = []
-        for msg in self.history[-5:]:
+        for msg in self.history[session_id][-5:]: # only keep the last 5 exchanges for context
             
-            machine_info = f" [about {self.get_original_machine_name}]" # if machine context is available, add it to the user message for better clarity in the prompt. also subscripting the first element
+            machine_info = f" [about {self.current_machine_context.get(session_id, 'unknown machine')}]"
             formatted.append(f"User: {msg['question']}{machine_info}")
             formatted.append(f"Assistant: {msg['answer']}")
 
         return "\n".join(formatted)
 
-    def clear(self):
+    def clear(self, session_id:str):
         """Clear chat history and machine context"""
-        self.history = []
-        self.pending_question = None
-        self.current_machine_context = None
-        logger.info("Chat history and machine context cleared")
+        self.history.pop(session_id, None)
+        self.current_machine_context.pop(session_id, None)
+        self.pending_question.pop(session_id, None)
 
+        logger.info(f"Cleared chat history for session: {self.history},\n {self.current_machine_context},\n {self.pending_question}")
 
+        logger.info(f"Cleared chat history for session: {session_id}")
+
+       
 
 # ============ Main Advanced RAG System ============
 class AdvancedLangChainRAG:
@@ -805,14 +818,13 @@ class AdvancedLangChainRAG:
         self.processor = None
         self.reranker = None
         self.logit_processor = None
-        self.monitor = RAGMonitor(config.LOG_DIR) if config.ENABLE_MONITORING else None
-        self.detected_language: str = "de"  # FIXED: Default language
+        self.monitor = RAGMonitor(config.REPORT_DIR) if config.ENABLE_MONITORING else None
 
         self.embedtokenizer = None
 
         # Index cache manager
         self.cache_manager = IndexCacheManager(config.CACHE_DIR)
-        self.chat_history = SimpleChatHistory()
+        self.chat_sessions = SimpleChatHistory()
 
         # Main document vectorstore and retriever
         self.vectorstore = None
@@ -822,12 +834,15 @@ class AdvancedLangChainRAG:
         #llm seetings
         self.llm_instance = None
         self._llm_lock = threading.Lock()
+        # Controls simultaneous GPU generation
+        self._gpu_lock = threading.Semaphore(1)
         self.tokenizer = None
         self.llm_device: Optional[str] = None
 
-        self._get_reranker() # loading the reranker at init to avoid doing it during the first user query, which can be slow
+        if self.config.USE_RERANKING:
+            self._get_reranker() # loading the reranker at init to avoid doing it during the first user query, which can be slow
 
-        for dir_path in [config.CACHE_DIR, config.LOG_DIR]:
+        for dir_path in [config.CACHE_DIR, config.REPORT_DIR]:
             Path(dir_path).mkdir(exist_ok=True, parents=True)
 
     def initialize_llm(self, model_id):
@@ -857,11 +872,11 @@ class AdvancedLangChainRAG:
             model_kwargs = {}
 
             if self.config.USE_GPU:
-                model_kwargs["torch_dtype"] = torch.float16
+                model_kwargs["dtype"] = torch.float16
                 model_kwargs["device_map"] = "auto"
                 model_kwargs["low_cpu_mem_usage"] = True 
             else:
-                model_kwargs["torch_dtype"] = torch.float32
+                model_kwargs["dtype"] = torch.float32
                 model_kwargs["device_map"] = {"": "cpu"}
            
 
@@ -1065,41 +1080,20 @@ class AdvancedLangChainRAG:
             self.retriever = self.qdrant_system.retriever
 
   
-    def build_prompt(self, question: str, context: str, history: str, machine_context: str = " ") -> str:
+    def build_prompt(self, question: str, context: str, history: str, machine_context: str = " ", detected_language: str = "en") -> str:
         """Build the prompt for the LLM"""
 
-        logger.info(f'Detected language: {self.detected_language}')
+        logger.info(f'Detected language: {detected_language}')
 
         LANG_MAP = {
-            # Major European languages
+            # European languages
             "en": "English",
-            "de": "German (Deutsch)",
-            "fr": "French (Français)",
-            "es": "Spanish (Español)",
-            "it": "Italian (Italiano)",
-            "pt": "Portuguese (Português)",
-            "nl": "Dutch (Nederlands)",
-            "pl": "Polish (Polski)",
-            "sv": "Swedish (Svenska)",
-            "da": "Danish (Dansk)",
-            "no": "Norwegian (Norsk)",
-            "fi": "Finnish (Suomi)",
-            "el": "Greek (Ελληνικά)",
-            "cs": "Czech (Čeština)",
-            "hu": "Hungarian (Magyar)",
-            "ro": "Romanian (Română)",
-            "bg": "Bulgarian (Български)",
-            "sk": "Slovak (Slovenčina)",
-            "sl": "Slovenian (Slovenščina)",
-            "hr": "Croatian (Hrvatski)",
-            "sr": "Serbian (Српски)",
-            "bs": "Bosnian (Bosanski)",
-            "mk": "Macedonian (Македонски)",
+            "de": "German (Deutsch)"
 
         }
 
 
-        lang_name = LANG_MAP.get(self.detected_language, self.detected_language)
+        lang_name = LANG_MAP.get(detected_language, detected_language)
 
         system_msg = f"""\
 You are a helpful technical assistant. The query is a technical question regarding a {machine_context} machine. The provided context are blocks of text from the {machine_context} instruction manuals.
@@ -1272,7 +1266,7 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
         return "\n\n".join(context_parts)
 
     def _rag_query(self, question, return_sources, start_time,
-                   machine_context) :
+                   machine_context, session_id) :
         """Execute RAG pipeline for document-based queries"""
 
         if self.retriever is None:
@@ -1281,73 +1275,68 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
             return self._format_response(question, answer, [], time.time() - start_time,
                                         intent="document_query", used_rag=False)
 
-        access_control = 'public'
-        self.detected_language = self.detect_language_fasttext(question)["language"]
+        # Constant set to Public for now; can be extended to support other access levels in the future    
+        access_control = 'Public'
 
-        if len(machine_context) == 1:
-            logger.info(f'Machine context is one')
-            raw_question = question.replace('?',' ').strip() # do a question preprocssing. remove the question mark.
-            question = self.rephrase_query(raw_question, self.chat_history.original_machine_name) # if machine context is available, rephrase the query to be more specific to the machine, which can help retrieval. if original machine name is not available, use the raw question without rephrasing.
-            if question is None or question.strip() == "":
-                question = raw_question
-            logger.info(f'question {question} machine context {machine_context} language {self.detected_language}')
-            if machine_context[0] is None: # Fallback: if machine context is none, do retriever on entire dps
-                docs, filtered_size, prefetch_k, rrf_k, final_k = self.retriever.search(
+        detected_language = self.detect_language_fasttext(question)["language"]
+
+       
+        question = question.replace('?',' ').strip() # do a question preprocssing. remove the question mark.
+        logger.info(f'question {question} machine context {machine_context} language {detected_language}')
+        if not machine_context: # Fallback: if machine context is none, do retriever on entire dps
+            docs, filtered_size, prefetch_k, rrf_k, final_k = self.retriever.search(
                                     query=question,
                                     top_k=None,             # None → fully dynamic based on filtered count
                                     filter_machine = None,
-                                    filter_language= None,
                                     filter_access_control= access_control,
                                     use_hybrid=True
                                 )
 
-            else:
-                docs, filtered_size, prefetch_k, rrf_k, final_k  = self.retriever.search(
+        else:
+            docs, filtered_size, prefetch_k, rrf_k, final_k  = self.retriever.search(
                                     query= question,
                                     top_k= None,             # None → fully dynamic based on filtered count
                                     filter_machine = machine_context,
-                                    filter_language= None,
                                     filter_access_control= access_control,
                                     use_hybrid=True
                                 )
 
-            if self.config.USE_RERANKING:
+        if self.config.USE_RERANKING:
                 if self.reranker is None:
                    self._get_reranker()
                 rerank_results = self.reranker.rerank(question, docs, final_k)
                 logger.info(f'docs reranked to top {len(rerank_results)} docs.')
 
-            else:
-                logger.info(f'Not using reranking.')
-                rerank_results = docs
         else:
-            logger.warning('Machine context is more than 1')
-            rerank_results = []
-            filtered_size, prefetch_k, rrf_k, final_k  = 0,0,0,0
-        
+                logger.info(f'Reranker not used, using retrieved docs as is.')
+                rerank_results = docs
+   
 
         #-----now get the linked tables in the reranked docs if exist
+        # Logic is to check if the reranked docs have any table links in their metadata.
+        #  If yes, then fetch the corresponding chunks from the cache file and append them to the reranked docs list. 
+        # This is done to ensure that the context for the LLM includes any relevant table data that may be linked to the documents being considered.
         cachefilepath = self.cache_manager.chunks_file
         logger.info(f"cachefilepath: {cachefilepath}")
         with open(cachefilepath,"r") as f:
-            cachedata = json.load(f)
+                cachedata = json.load(f)
 
         rerankedwithdocs = []
         for doc in rerank_results:
-            metadata = doc.metadata if hasattr(doc, "metadata") else {}
-            table_links = metadata.get("table_links","")
-            rerankedwithdocs.append(doc) # to have the same order
-            if table_links:
-                # fetech corresponding chunks from the cache file
-                logger.info(f"table links found {table_links}")
-                for tablelink in table_links:
-                    for chunk in cachedata:
-                        if chunk.get("metadata", {}).get("table_id","") == tablelink:
-                            #convert tabledocs into doc object ad append it to
-                            rerankedwithdocs.append(Document(page_content=chunk.get('page_content'), metadata= chunk.get("metadata", {})))
-                            break
-            else:
-                logger.info(f"No table links found ")
+                metadata = doc.metadata if hasattr(doc, "metadata") else {}
+                table_links = metadata.get("table_links","")
+                rerankedwithdocs.append(doc) # to have the same order
+                if table_links:
+                    # fetech corresponding chunks from the cache file
+                    logger.info(f"table links found {table_links}")
+                    for tablelink in table_links:
+                        for chunk in cachedata:
+                            if chunk.get("metadata", {}).get("table_id","") == tablelink:
+                                #convert tabledocs into doc object ad append it to
+                                rerankedwithdocs.append(Document(page_content=chunk.get('page_content'), metadata= chunk.get("metadata", {})))
+                                break
+                else:
+                    logger.info(f"No table links found ")
 
 
 
@@ -1356,32 +1345,34 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
 
         context = self.build_context(rerankedwithdocs)
 
-        history_str = self.chat_history.get_history_string()
-        
-        prompt = self.build_prompt(question, context, history_str, machine_context = machine_context[0] if machine_context else " ")
+        history_str = self.chat_sessions.get_history_string(session_id) #chat history object for the session
+            
+        prompt = self.build_prompt(question, context, history_str, machine_context = machine_context[0] if machine_context else " ", detected_language = detected_language)
 
         if prompt:
             logger.info(f'prompt is \n {prompt}')
-            promptlength = len(self.tokenizer.encode(prompt, add_special_tokens=False))
-            logger.info(f'Prompt Length: {promptlength}')
+            prompt_length = len(self.tokenizer.encode(prompt, add_special_tokens=False))
+            logger.info(f'Prompt Length: {prompt_length}')
+
             try:
                 inputs = self.tokenizer(prompt, return_tensors="pt")
 
                 device = next(self.llm_instance.pipeline.model.parameters()).device
                 inputs = {k: v.to(device) for k, v in inputs.items()}
 
-                outputs = self.llm_instance.pipeline.model.generate(
-                            **inputs,
-                            max_new_tokens=self.config.MAX_NEW_TOKENS,
-                            do_sample= True,
-                            temperature=self.config.TEMP,
-                            top_p=self.config.TOP_P,
-                            top_k=self.config.TOP_K_SAMPLE,
-                            repetition_penalty=self.config.REPEAT_PENALTY,
-                            pad_token_id=self.tokenizer.pad_token_id,
-                            eos_token_id=self.tokenizer.eos_token_id,
-                            logits_processor=self.logit_processor,
-                            )
+                with self._gpu_lock: #So only one thread can generate at a time to avoid OOM errors on GPU
+                    outputs = self.llm_instance.pipeline.model.generate(
+                                **inputs,
+                                max_new_tokens=self.config.MAX_NEW_TOKENS,
+                                do_sample= True,
+                                temperature=self.config.TEMP,
+                                top_p=self.config.TOP_P,
+                                top_k=self.config.TOP_K_SAMPLE,
+                                repetition_penalty=self.config.REPEAT_PENALTY,
+                                pad_token_id=self.tokenizer.pad_token_id,
+                                eos_token_id=self.tokenizer.eos_token_id,
+                                logits_processor=self.logit_processor,
+                                )
 
                 input_length = inputs['input_ids'].shape[1]
                 new_tokens = outputs[0][input_length:]
@@ -1406,19 +1397,23 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
         else:
             logger.warning('prompt Constructor error')
 
-        self.chat_history.add_exchange(question, clean_answer, machine_context)
+        self.chat_sessions.add_exchange(session_id,
+                                        question,
+                                        clean_answer, 
+                                        machine_context)
 
         latency = time.time() - start_time
 
         if self.monitor:
             self.monitor.log_query(
+                session_id=session_id,
                 query=question,
                 answer=clean_answer,
                 retrieved_docs=rerank_results,
                 latency=latency,
                 metadata={
                     "machine_context": machine_context,
-                    "detected_language": self.detected_language,
+                    "detected_language": detected_language,
                     "access_control": access_control
 
                 }
@@ -1427,9 +1422,9 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
         return self._format_response(
             question = question, answer = clean_answer,docs = rerank_results, latency = latency,
             intent="document_query", used_rag=True, return_sources=return_sources,
-            machine_context=machine_context ,
+            machine_context=machine_context , language = detected_language,
             FS= filtered_size, PK = prefetch_k, RK = rrf_k, FK = final_k,
-            prompt_length = promptlength,
+            prompt_length = prompt_length,
             reranked_docs_len = (len(rerankedwithdocs))
 
         )
@@ -1441,7 +1436,7 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
                          prompt_length :int = None, reranked_docs_len:int = None,
                         intent: str = None, used_rag: bool = True,
                         return_sources: bool = True, awaiting_clarification: bool = False,
-                        machine_context: Optional[str] = None,
+                        machine_context: Optional[str] = None, language : str = None
                         ) -> Dict[str, Any]:
         """Format the response consistently"""
         response = {
@@ -1451,8 +1446,8 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
             "intent": intent,
             "used_rag": used_rag,
             "awaiting_clarification": awaiting_clarification,
-            "machine_context": machine_context or self.chat_history.current_machine_context,
-            'query_language': self.detected_language,
+            "machine_context": machine_context ,
+            'query_language': language,
             'FS' : FS,
             'PK': PK,
             'RK' : RK,
@@ -1472,112 +1467,21 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
 
         return response
 
-    def clear_history(self):
+    def clear_history(self, session_id: str):
         """Clear chat history and machine context"""
-        self.chat_history.clear()
+        self.chat_sessions.clear(session_id)
         self.machine_clarified = False # reset clarification flag
 
-    def get_current_machine(self) -> Optional[str]:
+    def get_machine_context(self, session_id: str) -> Optional[str]:
         """Get the currently active machine context"""
-        return self.chat_history.current_machine_context
+        return self.chat_sessions.get_machine_context(session_id)
 
-    def set_current_machine(self, machine_name: str):
+    def set_machine_context(self, session_id: str, machine_context: str):
         """Manually set the current machine context"""
-        self.chat_history.current_machine_context = machine_name
-        logger.info(f"Current machine context set to: {machine_name}")
+        self.chat_sessions.set_machine_context(session_id, machine_context)
+        logger.info(f"Current machine context set to: {machine_context}")
     
-    def set_original_machine_name(self, original_machine_name: str):
-        """Set the original machine name for query rephrasing fallback"""
-        self.chat_history.original_machine_name = original_machine_name
-        logger.info(f"Original machine name set to: {original_machine_name}")
-
-    def rephrase_query(self, query, machine_name) :
-
-        system_msg = f"""\
-You are a query rewriting assistant for a technical documentation chatbot.
-
-Your task is to rewrite the user's query into a standalone retrieval query for hybrid search.
-
-Rules:
-- If the query contains only generic references such as "it", "this", "that", "the machine", or "the device", and no prior context exists, rewrite the query as a request for information about the provided machine name itself.
-- Preserve all technical terminology, model numbers, alarm codes, parameter names, and part numbers exactly.
-- Use information from chat history only when it is necessary to resolve the user's question.
-- Prioritize nouns and technical entities over conversational wording.
-- Do NOT introduce information that is not supported by the query or chat history.
-- If the query is already clear and standalone, you can keep it mostly unchanged.
-- Return only the rewritten query in string format.""" 
-
-        user_content = f"""\
-Machine Name:
-{machine_name}
-
-Current Query:
-{query}
-
-Chat History:
-{self.chat_history.get_history_string()}
-"""
-     
-
-        if self.tokenizer and hasattr(self.tokenizer, 'apply_chat_template'):
-            try:
-                messages = [
-                    {"role": "system", "content": system_msg},
-                    {"role": "user", "content": user_content}
-                ]
-                prompt = self.tokenizer.apply_chat_template(
-                    messages,
-                    tokenize= False, #we tokenize it later
-                    add_generation_prompt= True,
-                    enable_thinking= False
-                )
-    
-            except Exception as e:
-                logger.warning(f"Chat template failed: {e}, using fallback format")
-
-                prompt = f"""<|im_start|>system
-                        /no_think
-                        {system_msg}<|im_end|>
-                        <|im_start|>user
-                        {user_content}<|im_end|>
-                
-                        <|im_start|>assistant
-                        """
-
-        if prompt:
-            logger.info(f'rephrased prompt is \n {prompt}')
-            try:
-                inputs = self.tokenizer(prompt, return_tensors="pt")
-
-                device = next(self.llm_instance.pipeline.model.parameters()).device
-                inputs = {k: v.to(device) for k, v in inputs.items()}
-
-                outputs = self.llm_instance.pipeline.model.generate(
-                            **inputs,
-                            max_new_tokens=120,
-                            do_sample=False,          # deterministic — important for rephrasing
-                            temperature=None,
-                            top_p=None,
-                            top_k=None,
-                            )
-
-                input_length = inputs['input_ids'].shape[1]
-                new_tokens = outputs[0][input_length:]
-                raw_response = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
-                logger.info(f"Raw LLM output type: {raw_response}")
-
-            except Exception as e:
-                logger.error(f"LLM invocation failed: {e}")
-                return None
-    
-        else:
-            logger.warning('prompt Constructor error')
-            return None
-
-        return raw_response.strip()
-
-
-    def run_pipeline_from_result_dicts(self, force_rebuild: bool, documents_folder: str, model_id :str):
+    def run_bot(self, force_rebuild: bool, documents_folder: str, model_id :str):
 
         """
         Run the RAG pipeline from pre-processed result dicts.
@@ -1593,17 +1497,15 @@ Chat History:
             is_valid, reason = self.cache_manager.check_index_valid(
                 documents_folder, self.config
             )
-            is_valid = True #uncomment later
             if is_valid:
                 logger.info(f"✓ Using cached index: {reason}")
-                logger.info(f"\n✓ Using cached index (no changes detected)")
 
                 self.processed_docs = self.cache_manager.load_processed_chunks()
                 if self.processed_docs:
                         self.setup_retriever(self.processed_docs, force_rebuild)
                         logger.info(f" Loaded {len(self.processed_docs)} cached document chunks")
                         self.initialize_llm(model_id)
-                        logger.info("✓ Index ready!")
+                        logger.info("All systems initialized and ready for queries!")
                         return
                 else:
                         logger.warning("Could not load cached chunks, rebuilding...")
@@ -1616,11 +1518,12 @@ Chat History:
             logger.info("\n⟳ Force rebuild requested")
 
 
-        logger.info("  Processing documents...")
-
+        logger.info("Processing documents...")
+    
         self.load_embedtokenizer()
-        file_dir = Path("text_processing")
+        file_dir = Path("Inputs")
         file_dir.mkdir(exist_ok=True)
+
         processor = processDocument(
             tokenizer = self.embedtokenizer,
             chunk_size = self.config.CHUNK_SIZE_TOKENS,
@@ -1629,11 +1532,12 @@ Chat History:
             pdf_folder=documents_folder,
             lang_model=lang_model,
             run_type=self.config.RUN_TYPE)
+        
         end_chunks = processor.run() # process documents and creates chunks back
         for i, chunk in enumerate(end_chunks, 1):
             chunk['chunk_id'] = i
 
-        #convert to doc objects
+        # converting to doc objects
         end_chunks = [Document(page_content=chunk['content'], metadata={k:v for k,v in chunk.items() if k != 'content'}) for chunk in end_chunks]
         result_dir = Path(f"{file_dir}/Final")
         result_dir.mkdir(exist_ok=True)
@@ -1651,20 +1555,19 @@ Chat History:
         self.setup_retriever(end_chunks, force_rebuild) # this calls the qdrant system to index the documents
 
         self.initialize_llm(model_id)
-        logger.info("✓ Index ready!")
+        logger.info("All systems initialized and ready for queries!")
 
 def main():
     """Main function demonstrating the enhanced RAG system"""
 
-    ##Configure system, you can adjust these settings as needed
+    ## Configure system, you can adjust these settings as needed
 
     config = AdvancedRAGConfig(
         USE_HYBRID_SEARCH=True,
-        USE_RERANKING=True,
+        USE_RERANKING=False,
         ENABLE_MONITORING=True,
-
-        USE_8BIT= False,
-        USE_4BIT= True,
+        USE_8BIT= True,
+        USE_4BIT= False,
 
     )
 
@@ -1674,17 +1577,18 @@ def main():
     # # Initialize RAG system
     rag = AdvancedLangChainRAG(config)
 
-    # #Run pipeline
+    # # Run pipeline
     force_rebuild = False
 
-    rag.run_pipeline_from_result_dicts(
+    rag.run_bot(
         force_rebuild = force_rebuild,
         documents_folder = documents_folder,
         model_id = rag.config.LLM_MODEL_ID
     )
 
-   
-    # --------------- LIVE RAG SYSTEM INTERACTION -----------------
+    
+    
+    ## --------------- LIVE RAG SYSTEM INTERACTION -----------------
 
 
     logger.info("\n" + "="*80)
@@ -1723,6 +1627,7 @@ def main():
                   f"[Language: {response.get('query_language', 'unknown')}]")
             logger.info("-" * 80)
             logger.info(f"\n{response['answer']}")
+           
 
             if response.get('sources'):
                 logger.info(f"\n Sources ({len(response['sources'])} documents):")
@@ -1748,4 +1653,5 @@ def main():
             logger.info(f"Sorry, an error occurred: {e}")
 
 
-
+if __name__ == "__main__":
+    main()

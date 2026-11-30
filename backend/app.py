@@ -1,5 +1,5 @@
 """
-FastAPI Backend for Advanced RAG System
+FastAPI Backend for RAG System
 """
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
@@ -11,21 +11,26 @@ import uvicorn
 import logging
 import time
 import os
-from enum import Enum
+import asyncio
+from starlette.concurrency import run_in_threadpool
 
-#immporting python modules for the RAG system
-
-from maincode import (
+# importing python modules for the RAG system
+from backendcode import (
     AdvancedRAGConfig,
     AdvancedLangChainRAG
 )
-
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+from logger import get_logger
+logger = get_logger("backend", "backend.log")
 
 # Global RAG instance
 rag_instance: Optional[AdvancedLangChainRAG] = None
+
+# ============ Concurrency Configuration ============
+
+# Maximum number of requests allowed to enter the backend
+MAX_CONCURRENT_REQUESTS = 10
+
+request_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 
 # ============ Configuration ============
 
@@ -41,29 +46,27 @@ class ChatRequest(BaseModel):
     """Request model for chat endpoint"""
     message: str = Field(..., min_length=1, max_length=5000, description="User message")
     return_sources: bool = Field(default=True, description="Whether to return source documents")
-
+    session_id: Optional[str] = Field(default=None, description="Session ID for chat history and context")
 
 class ChatResponse(BaseModel):
     """Response model for chat endpoint"""
     question: str
     answer: str
     latency: float
-    machine_context: List[str] = []
+    machine_context: str = ""
     sources: Optional[List[Dict[str, Any]]] = None
+    session_id: Optional[str] = None
 
-
-class StatusResponse(BaseModel):
-    """Response model for system status"""
-    status: str
-    is_initialized: bool
-    current_machine_context: List[str] = []
-    available_machines: List[str] = []
-    chunk_count: Optional[int] = None
 
 
 class RatingRequest(BaseModel):
     """Request model for rating an answer"""
     rating: str = Field(..., pattern="^(right|wrong|maybe)$", description="Rating: 'right' or 'wrong' or 'maybe'")
+    session_id: Optional[str] = Field(default=None, description="Session ID for the chat history to rate")
+
+class ClearHistory(BaseModel):
+    """Request model for clearing chat history"""
+    session_id: str = Field(..., description="Session ID for the chat history to clear")
 
 
 class InitializeRequest(BaseModel):
@@ -74,17 +77,10 @@ class InitializeRequest(BaseModel):
 
 class MachineContextRequest(BaseModel):
     """Request model for setting machine context"""
-    machine_name: List[str] = []
-    original_name: Optional[str] = None # to store the original machine name for retrieval based on the original name(for query rephrasing)
+    machine_name: str = Field(..., description="Name of the machine to set as context")
+    session_id: str = Field(default=None, description="Session ID for chat history and context")
 
-class Metrics(BaseModel):
-    """Response model for system metrics"""
-    total_queries: int
-    rated_queries : int
-    avg_latency: float
-    median_latency: float
-    avg_docs_retrieved: float
-    answer_correctness_distribution: Dict[str, float]
+
 
 # ============ Lifespan Management ============
 
@@ -101,17 +97,17 @@ def initialize_rag_system(documents_folder: str,
         #adjust these settings as needed
         config = AdvancedRAGConfig(
         USE_HYBRID_SEARCH=True,
-        USE_RERANKING=True,
+        USE_RERANKING=False, #set to False to accomodate vram requirements
         ENABLE_MONITORING=True,
 
-        USE_8BIT= False,
-        USE_4BIT= True, # 4 Bit quantized Qwen3-30B-A3B
+        USE_8BIT= True, # set to True to use 8 bit quantization for LLM model
+        USE_4BIT= False, # 
         )
         
         rag_instance = AdvancedLangChainRAG(config)
-    
+
       
-        rag_instance.run_pipeline_from_result_dicts(
+        rag_instance.run_bot(
         force_rebuild= force_rebuild,
         documents_folder= documents_folder,
         model_id = config.LLM_MODEL_ID
@@ -213,9 +209,6 @@ async def health_check():
 
 
 
-
-
-
 @app.post("/initialize", tags=["System"])
 async def initialize_system(request: InitializeRequest, background_tasks: BackgroundTasks):
     """
@@ -260,23 +253,34 @@ async def chat(request: ChatRequest):
     Supports intent routing and machine context memory.
     """
     rag = get_rag_instance()
-    
-    try:
 
-        start_time = time.time()
-        response = rag._rag_query(question = request.message, return_sources=request.return_sources, machine_context= rag.get_current_machine(), start_time = start_time)
-        
-        return ChatResponse(
-            question= response.get("question", request.message),
-            answer= response.get("answer", ""),
-            latency=response.get("latency", time.time() - start_time),
-            machine_context= rag.get_current_machine(),
-            sources=response.get("sources") if request.return_sources else None
-        )
-        
-    except Exception as e:
-        logger.error(f"Chat error: {e}")
-        raise HTTPException(status_code=500, detail=f"Error processing message: {str(e)}")
+    async with request_semaphore:
+ 
+        try:
+
+            start_time = time.time()
+
+            # Run synchronous RAG pipeline in a worker thread
+            response = await run_in_threadpool(
+                rag._rag_query,
+                question=request.message,
+                return_sources=request.return_sources,
+                machine_context=rag.get_machine_context(request.session_id),
+                session_id = request.session_id,
+                start_time=start_time
+            )
+           
+            return ChatResponse(
+                question= response.get("question", request.message),
+                answer= response.get("answer", ""),
+                latency=response.get("latency", time.time() - start_time),
+                machine_context= rag.get_machine_context(request.session_id),
+                sources=response.get("sources") if request.return_sources else None
+            )
+            
+        except Exception as e:
+            logger.error(f"Chat error: {e}")
+            raise HTTPException(status_code=500, detail=f"Error processing message: {str(e)}")
 
 
 @app.post("/chat/rate", tags=["Chat"])
@@ -285,7 +289,7 @@ async def rate_answer(request: RatingRequest):
     rag = get_rag_instance()
     
     if rag.monitor:
-        success = rag.monitor.update_last_entry_correctness(request.rating)
+        success = rag.monitor.update_last_entry_correctness(request.session_id, request.rating)
         if success:
             return {"status": "success", "rating": request.rating}
         else:
@@ -295,41 +299,24 @@ async def rate_answer(request: RatingRequest):
 
 
 @app.post("/chat/clear", tags=["Chat"])
-async def clear_history():
+async def clear_history(request: ClearHistory):
     """Clear chat history and machine context"""
     rag = get_rag_instance()
-    rag.clear_history()
+    rag.clear_history(request.session_id)
     return {"status": "success", "message": "Chat history and context cleared"}
 
-
-@app.get("/context", tags=["Context"])
-async def get_machine_context():
-    """Get the current machine context"""
-    rag = get_rag_instance()
-    return {
-        "machine_context": rag.get_current_machine(),
-        "has_context": rag.get_current_machine() is not None
-    }
 
 
 @app.post("/machines/set_context", tags=["Context"])
 async def set_machine_context(request: MachineContextRequest):
     """Manually set the machine context"""
     rag = get_rag_instance()
-    rag.set_current_machine(request.machine_name)
-    rag.set_original_machine_name(request.original_name) # store the original machine name for retrieval based on the original name(for query rephrasing)
+    rag.set_machine_context(request.session_id, request.machine_name)
+    
     return {
         "status": "success",
         "machine_context": request.machine_name
     }
-
-
-@app.delete("/context", tags=["Context"])
-async def clear_machine_context():
-    """Clear the machine context (but keep chat history)"""
-    rag = get_rag_instance()
-    rag.chat_history.current_machine_context = None
-    return {"status": "success", "message": "Machine context cleared"}
 
 
 
@@ -358,26 +345,6 @@ async def rebuild_index(documents_folder: str, chunking_strategy: str = "customS
         logger.error(f"Rebuild failed: {e}")
         raise HTTPException(status_code=500, detail=f"Rebuild failed: {str(e)}")
 
-
-@app.get("/metrics", response_model = Metrics, tags=["Monitoring"])
-async def get_metrics():
-    """Get system metrics and performance data"""
-    rag = get_rag_instance()
-    
-    if not rag.monitor:
-        raise HTTPException(status_code=400, detail="Monitoring not enabled")
-    
-    metrics = rag.monitor.generate_and_write_report()
-    
-    return Metrics (
-        total_queries = metrics.get("total_queries", 0),
-        rated_queries = metrics.get("rated_queries",0),
-        avg_latency = metrics.get("avg_latency", 0),
-        median_latency = metrics.get("median_latency", 0),
-        avg_docs_retrieved = metrics.get("avg_docs_retrieved", 0),
-        answer_correctness_distribution = metrics.get("answer_correctness_distribution", {})
-
-    )
 
 
 # ============ Run Server ============

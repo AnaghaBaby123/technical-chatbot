@@ -1,17 +1,19 @@
+# calling logger function from logger.py to setup logging for text_processing.py
+from logger import get_logger
+
+# importing necessary modules
 import pymupdf4llm
 import json
 import re
-import fasttext
 import os
 import spacy
 from pathlib import Path
-import logging
 import unicodedata
-from langchain_core.documents import Document
 import pathlib
-from transformers import AutoTokenizer
-logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
+
+# Setup logging
+logger = get_logger("text_processing", "text.log")
+
 
 class processDocument:
     
@@ -36,7 +38,7 @@ class processDocument:
         """
         result = {}
 
-        for root, dirs, files in os.walk(folder_path):
+        for root, _, files in os.walk(folder_path):
             pdfs = [
                 os.path.join(root, f)
                 for f in files
@@ -54,7 +56,7 @@ class processDocument:
             conf = float(probs[0])
 
             return {
-                        "language": lang if conf >= threshold else "en",
+                        "language": lang if conf >= threshold else "en", #default to English if confidence is low
                         "confidence": conf
                     }
     
@@ -69,17 +71,16 @@ class processDocument:
                         text = re.sub(r'\n', ' ', text)
                         text = re.sub(r' +', ' ', text)
                         if len(text) > 100:   # ignore very short text
-                            print(text)
+                            
                             lang_info = self.detect_language_fasttext(text)['language']
                             lang_detected = True
                             return lang_info
                 if not lang_detected: # if there are no text items, try tables Fallback method
                     for chunk in chunks:
                         if chunk["type"] == "table":
-                            print("table")
                             
                             table_content = chunk["content"].strip().replace('\n',' ')
-                            print(table_content)
+                         
                             lang_info = self.detect_language_fasttext(table_content)['language']
                             lang_detected = True
                             return lang_info

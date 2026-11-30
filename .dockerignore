@@ -4,10 +4,18 @@ backend/logs/
 backend/__pycache__/
 backend/logs/
 backend/index/
-backend/dataset/
 backend/qdrant_data/
 backend/qdrant_index/
+backend/reports/
+backend/Inputs/
+backend/lid.176.bin
 .venv/
+
+kubectl
+kubectl.sha256
+minikube_latest_amd64.deb
+
+backend.tar
 
 # Python
 **/__pycache__/
@@ -15,15 +23,6 @@ backend/qdrant_index/
 **/*.pyo
 *.egg-info/
 **/.pytest_cache/
-
-# Backend data/runtime dirs (already volume-mounted anyway)
-backend/cache/
-backend/logs/
-backend/index/
-backend/dataset/
-backend/qdrant_data/
-backend/qdrant_index/
-backend/text_processing/
 
 
 # Environment & tooling

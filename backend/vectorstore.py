@@ -1,20 +1,15 @@
+# calling logger function from logger.py to setup logging for text_processing.py
+from logger import get_logger
 
+# importing necessary modules
 import os
-
-import json
-import hashlib
-from datetime import datetime
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass
 from pathlib import Path
-import logging
 import uuid
 import numpy as np
-import hashlib
-from typing import List, Set, Dict, Tuple, Optional
+from typing import List,  Dict, Tuple, Optional
 from langchain_core.documents import Document
-import logging
-from difflib import SequenceMatcher
 
 # Qdrant imports
 from qdrant_client import QdrantClient, models
@@ -30,45 +25,21 @@ from qdrant_client.http.models import (
     FieldCondition,
     MatchValue,
     MatchAny,
-    SearchRequest,
-    NamedVector,
-    NamedSparseVector,
     Prefetch,
     FusionQuery,
     Fusion,
 )
-from transformers import AutoTokenizer
+
 from pathlib import Path
-
-
-import re
-import pathlib
-from pathlib import Path
-import fasttext
-import json
-
-
-from langchain_text_splitters import (
-        RecursiveCharacterTextSplitter,
-        MarkdownHeaderTextSplitter,
-        TokenTextSplitter
-    )
-from transformers import AutoTokenizer
-
 from langchain_core.documents import Document
-    
-    
-
-
 # BGE-M3 for embeddings
 from FlagEmbedding import BGEM3FlagModel
-
 # LangChain Document
 from langchain_core.documents import Document
 import torch
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+# Setup logging
+logger = get_logger("vector", "vector.log")
 
 
 # ============ Configuration ============
@@ -77,9 +48,9 @@ class QdrantRAGConfig:
     """Configuration for Qdrant-based RAG system"""
     
     # Qdrant settings
-    QDRANT_PATH: str = "./qdrant_data" 
+    QDRANT_PATH: str = "/app/qdrant_data" 
     COLLECTION_NAME: str = "machine_manuals"
-    ServerMode: bool = False
+    SERVER: bool = True  # True for REST API, False for local path
 
     # BGE-M3 settings
     EMBED_MODEL_ID: str = "BAAI/bge-m3"
@@ -99,9 +70,7 @@ class QdrantRAGConfig:
     # Batch settings
     BATCH_SIZE: int = 32
     
-    # Index settings
-    INDEX_DIR: str = "./qdrant_index"
-    CACHE_DIR: str = "./qdrant_cache"
+  
     
     # HNSW index parameters
     HNSW_M: int = 16
@@ -121,10 +90,7 @@ class QdrantRAGConfig:
     MIN_FINAL_K: int = 10           # floor for final window
     # --------------------------------
     
-    def __post_init__(self):
-        Path(self.INDEX_DIR).mkdir(parents=True, exist_ok=True)
-        Path(self.CACHE_DIR).mkdir(parents=True, exist_ok=True)
-
+    
     def get_dynamic_retrieval_k(self, filtered_size: int) -> Tuple[int, int]:
         """
         Compute (prefetch_k, final_k) based on the number of points
@@ -158,7 +124,6 @@ class QdrantRAGConfig:
         
         return prefetch_k, rrf_k, final_k
 
-
 # ============ BGE-M3 Embedding Manager ============
 class BGEM3EmbeddingManager:
     """
@@ -180,11 +145,11 @@ class BGEM3EmbeddingManager:
         logger.info(f"Loading BGE-M3 model: {self.config.EMBED_MODEL_ID}")
         
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
-        logger.info(f"Using device: {device}")
+        logger.info(f"vector is using device: {device}")
         
         self.model = BGEM3FlagModel(
             self.config.EMBED_MODEL_ID,
-            use_fp16=self.config.USE_FP16 and device == 'cuda',
+            use_fp16=self.config.USE_FP16 and device == device,
             device=device
         )
         
@@ -295,11 +260,11 @@ class QdrantStoreManager:
     def _connect(self):
         """Establish connection to Qdrant"""
         if self.config.QDRANT_PATH:
-            print(f"Connecting to local Qdrant at: {self.config.QDRANT_PATH}")
             logger.info(f"Connecting to local Qdrant at: {self.config.QDRANT_PATH}")
             self.client = QdrantClient(path=self.config.QDRANT_PATH)
         else:
-            if self.config.ServerMode:
+            logger.info("Connecting to Qdrant via REST API")
+            if self.config.SERVER:
                 qdrant_host = os.getenv("QDRANT_HOST", "localhost")
                 qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
                 logger.info(f"Connecting to Qdrant via REST at: "
@@ -467,7 +432,6 @@ class QdrantHybridRetriever:
         query: str,
         top_k: int = None,
         filter_machine: Optional[str] = None,
-        filter_language: Optional[str] = None,
         filter_access_control: Optional[str] = None,
         use_hybrid: bool = True
         ) -> List[Document]:
@@ -492,7 +456,7 @@ class QdrantHybridRetriever:
         """
         # Build filter first so we can count matching points
         filter_conditions = self._build_filter(
-            filter_machine, filter_language, filter_access_control
+            filter_machine, filter_access_control
         )
 
         # Count points that survive routing — this is the key insight:
@@ -560,7 +524,6 @@ class QdrantHybridRetriever:
     def _build_filter(
         self,
         machine: List[str],
-        language: List[str],
         access_control: Optional[str]
         ) -> Optional[Filter]:
 
@@ -579,25 +542,7 @@ class QdrantHybridRetriever:
             ]
             must_conditions.append(Filter(should=machine_conditions))
 
-        if language:
-            if isinstance(language, str):
-                language = [language]
-            if len(language) == 1:
-                must_conditions.append(
-                    FieldCondition(
-                        key="language",
-                        match=MatchValue(value=language[0].lower())
-                    )
-                )
-            else:
-                language_conditions = [
-                    FieldCondition(
-                        key="language",
-                        match=MatchValue(value=lang.lower())
-                    )
-                    for lang in language
-                ]
-                must_conditions.append(Filter(should=language_conditions))
+        
 
         if access_control:
             must_conditions.append(
@@ -984,9 +929,6 @@ class QdrantRAGSystem:
     
     def __init__(self, config: QdrantRAGConfig = None):
         self.config = config or QdrantRAGConfig()
-        
-        logger.info("Initializing Qdrant RAG System...")
-        
         self.embeddings = BGEM3EmbeddingManager(self.config)
         self.store = QdrantStoreManager(self.config)
         self.retriever = QdrantHybridRetriever(

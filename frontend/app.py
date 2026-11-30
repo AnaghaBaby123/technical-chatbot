@@ -1,7 +1,11 @@
+from platform import machine
+from urllib import response
+
 import streamlit as st
 import requests
 import os
 import markdown
+import uuid
 
 # docker style
 # public API URL for browser-side usage (proxied by nginx)
@@ -15,10 +19,8 @@ BACKEND_INTERNAL_URL = os.getenv("BACKEND_INTERNAL_URL", "http://backend:8000")
 # BACKEND_INTERNAL_URL = os.getenv("BACKEND_INTERNAL_URL", "http://localhost:8000")
 
 #logging configuration
-import logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
+from logger import get_logger
+logger = get_logger("frontend", "frontend.log")
 
 # Page configuration
 st.set_page_config(
@@ -323,199 +325,9 @@ st.markdown("""
     
 </style>
 """, unsafe_allow_html=True)
-# Custom CSS for dark theme styling
-st.markdown("""
-<style>
-    /* Main background */
-    .stApp { 
-        background: linear-gradient(135deg, #ffffff 0%, #f8fafc 50%, #ffffff 100%);
-    }
-    
-
-    /* Chat message containers (white theme) */
-.user-message {
-    background: linear-gradient(135deg, rgba(226, 232, 240, 0.8), rgba(203, 213, 225, 0.8));
-    border: 1px solid rgba(148, 163, 184, 0.4);
-    border-radius: 15px;
-    padding: 15px 20px;
-    margin: 10px 0;
-    margin-left: 20%;
-    color: #0f172a; /* Slate-900 text */
-}
-
-.assistant-message {
-    background: #f1f5f9;
-    border: 1px solid rgba(226, 232, 240, 0.8);
-    border-radius: 15px;
-    padding: 15px 20px;
-    margin: 10px 0;
-    margin-right: 20%;
-    color: #1e293b; /* Slate-800 text */
-}
-
-/* Message metadata (lighter text for white theme) */
-.message-meta {
-    font-size: 0.75rem;
-    color: #64748b; /* Slate-500 */
-    margin-top: 8px;
-    display: flex;
-    gap: 15px;
-}
-
-.meta-item {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-}
-
-    /* Source documents */
-    .source-box {
-        background: rgba(241, 245, 249, 0.8);
-        border: 1px solid rgba(226, 232, 240, 0.8);
-        border-radius: 10px;
-        padding: 12px;
-        margin: 5px 0;
-        font-size: 0.85rem;
-    }
-    
-    .source-header {
-        color: #475569;
-        font-weight: 500;
-        margin-bottom: 5px;
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }
-    
-    .table-badge {
-        background: rgba(245, 158, 11, 0.15);
-        color: #d97706;
-        padding: 2px 8px;
-        border-radius: 4px;
-        font-size: 0.7rem;
-        font-weight: 600;
-    }
-    
-    /* Status indicator */
-    .status-indicator {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        padding: 5px 12px;
-        border-radius: 20px;
-        font-size: 0.8rem;
-    }
-    
-    .status-ready {
-        background: rgba(34, 197, 94, 0.15);
-        border: 1px solid rgba(34, 197, 94, 0.4);
-        color: #15803d;
-    }
-    
-    .status-offline {
-        background: rgba(239, 68, 68, 0.15);
-        border: 1px solid rgba(239, 68, 68, 0.4);
-        color: #991b1b;
-    }
-    
-    /* Machine context badge */
-    .machine-badge {
-        background: rgba(245, 158, 11, 0.15);
-        border: 1px solid rgba(245, 158, 11, 0.4);
-        color: #d97706;
-        padding: 5px 12px;
-        border-radius: 20px;
-        font-size: 0.8rem;
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-    }
-    
-    /* Sidebar styling */
-    .sidebar-header {
-        font-size: 1.5rem;
-        font-weight: 600;
-        margin-bottom: 20px;
-        background: linear-gradient(135deg, #f59e0b, #ea580c);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-    }
-    
-    /* Button styling */
-    .stButton > button {
-        background: linear-gradient(135deg, #06b6d4, #3b82f6);
-        color: white;
-        border: none;
-        border-radius: 10px;
-        padding: 10px 20px;
-        font-weight: 500;
-        transition: all 0.3s ease;
-    }
-    
-    .stButton > button:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 10px 20px rgba(6, 182, 212, 0.3);
-    }
-    
-    /* Input styling */
-    .stTextInput > div > div > input {
-        background: #ffffff;
-        border: 1px solid rgba(226, 232, 240, 0.8);
-        border-radius: 10px;
-        color: #1e293b;
-    }
-    
-    .stTextArea > div > div > textarea {
-        background: #ffffff;
-        border: 1px solid rgba(226, 232, 240, 0.8);
-        border-radius: 10px;
-        color: #1e293b;
-    }
-    
-    /* Hide Streamlit branding */
-    #MainMenu {visibility: hidden;}
-    footer {visibility: hidden;}
-    
-    /* Welcome card */
-    .welcome-card {
-        background: rgba(248, 250, 252, 0.9);
-        border: 1px solid rgba(226, 232, 240, 0.8);
-        border-radius: 20px;
-        padding: 40px;
-        text-align: center;
-        margin: 50px auto;
-        max-width: 600px;
-    }
-    
-    .welcome-icon {
-        font-size: 4rem;
-        margin-bottom: 20px;
-    }
-    
-    /* Suggestion buttons */
-    .suggestion-btn {
-        background: #ffffff;
-        border: 1px solid rgba(226, 232, 240, 0.8);
-        border-radius: 10px;
-        padding: 12px 16px;
-        margin: 5px;
-        cursor: pointer;
-        transition: all 0.2s ease;
-        color: #475569;
-        text-align: left;
-    }
-    
-    .suggestion-btn:hover {
-        background: #f1f5f9;
-        border-color: rgba(6, 182, 212, 0.6);
-        color: #1e293b;
-    }
-    
-    
-
-""", unsafe_allow_html=True)
 
 
+# CONSTANTS
 show_sources = True  
 show_metadata = True
 
@@ -526,16 +338,20 @@ if "machine_context" not in st.session_state:
     st.session_state.machine_context = None
 if "last_response_id" not in st.session_state:
     st.session_state.last_response_id = None
+if "session_id" not in st.session_state:
+    st.session_state.session_id = str(uuid.uuid4())
 
 
+# 4 functions to interact with the backend API : session state id is passed to the backend for user identification.
 
-
-def send_message(message: str, return_sources: bool = True):
+def send_message(session_id: str, message: str, return_sources: bool = True):
     """Send a message to the API and get response"""
     try:
         response = requests.post(
             f"{BACKEND_INTERNAL_URL}/chat",
-            json={"message": message, "return_sources": return_sources},
+            json={"session_id": session_id,
+                "message": message, 
+                "return_sources": return_sources},
             timeout=120
         )
         if response.status_code == 200:
@@ -550,12 +366,15 @@ def send_message(message: str, return_sources: bool = True):
         return {"error": str(e)}
 
 
-def rate_answer(rating: str):
+def rate_answer(session_id:str, rating: str):
     """Rate the last answer"""
     try:
         response = requests.post(
             f"{BACKEND_INTERNAL_URL}/chat/rate",
-            json={"rating": rating},
+            json={
+                "session_id": session_id,
+                "rating": rating
+                },
             timeout=10
         )
         return response.status_code == 200
@@ -563,14 +382,39 @@ def rate_answer(rating: str):
         return False
 
 
-def clear_history():
+def clear_history(session_id: str):
     """Clear chat history on the server"""
     try:
-        response = requests.post(f"{BACKEND_INTERNAL_URL}/chat/clear", timeout=10)
+        response = requests.post(f"{BACKEND_INTERNAL_URL}/chat/clear", 
+                                json={
+                                    "session_id": session_id
+                                    },
+                                timeout=10)
         return response.status_code == 200
     except:
         return False
 
+def set_machine_context(session_id: str, machine: str):
+    """Set the machine context on the backend"""
+    try:
+        print("Session ID:", session_id, type(session_id))
+        print("Machine:", machine, type(machine))
+        response = requests.post(
+            f"{BACKEND_INTERNAL_URL}/machines/set_context",
+            json={
+                "session_id": session_id,
+                "machine_name": machine
+                },
+            timeout=10
+        )
+        print("STATUS:", response.status_code)
+        print("DETAIL:", response.text)
+        return response.status_code == 200
+    except:
+        return False
+
+
+# Get list of available machines from the backend (doesnt need to pass session state id as it is not user specific)
 
 def get_machines():
     """Get list of available machines"""
@@ -582,59 +426,39 @@ def get_machines():
     except:
         return {}
 
-def get_metrics():
-    """Get system metrics"""
-    try:
-        response = requests.get(f"{BACKEND_INTERNAL_URL}/metrics", timeout=10)
-        if response.status_code == 200:
-            return response.json()
-        return {}
-    except:
-        return {}
 
-def set_machine_context(machine: str, original_name: str):
-    """Set the machine context on the backend"""
-    try:
-        
-        response = requests.post(
-            f"{BACKEND_INTERNAL_URL}/machines/set_context",
-            json={"machine_name": [machine], "original_name": original_name},
-            timeout=10
-        )
-        return response.status_code == 200
-    except:
-        return False
 
 # Sidebar
 with st.sidebar:
-    st.markdown('<div class="sidebar-header">🤖 P Bot 1.0</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sidebar-header">Bot 1.0</div>', unsafe_allow_html=True)
     
 
-    st.markdown("Technischer Dokumentationsassistent für Pfeuffer-Maschinent")
+    st.markdown("Technischer Dokumentationsassistent")
     st.markdown("---")
     
 
     # Actions
     
     if st.button(" + Neuer Chat", use_container_width=True):
-        if clear_history():
+        if clear_history(st.session_state.session_id):
             st.session_state.messages = []
             st.session_state.machine_context = None
             st.session_state.machine_selected = False   # ← add this line
+            st.session_state.session_id = str(uuid.uuid4())  # Generate a new session ID
             st.rerun()
         else:
             st.error("Failed to clear history")
     
 
 #Include your machines here. For now, it's an empty list. You can populate it with actual machine names.
-MACHINES = [] 
+MACHINES = ["General"] 
 
 if not st.session_state.get("machine_selected"):
         # ── Welcome / machine selection screen ──────────────────────────────
         st.markdown("""
         <div style="max-width:520px; margin:80px auto 0; text-align:center;">
             <div style="font-size:3rem; margin-bottom:16px;">🤖</div>
-            <h2 style="font-weight:500; margin-bottom:8px;">Willkommen bei P Bot – Technischer Dokumentationsassistent für Pfeuffer-Maschinen</h2>
+            <h2 style="font-weight:500; margin-bottom:8px;">Willkommen bei Bot – Technischer Dokumentationsassistent für Maschinen</h2>
             <p style="color:#64748b; margin-bottom:32px;">
                 Bitte wählen Sie einen Maschinenkontext aus, um Ihre Sitzung zu starten.
             </p>
@@ -645,19 +469,21 @@ if not st.session_state.get("machine_selected"):
         with col_c:
             selected_machine = st.selectbox(
                 "Machine",
-                options=["— Wählen Sie eine Pfeuffer-Maschine aus —"] + MACHINES,
+                options=["— Wählen Sie eine Maschine aus —"] + MACHINES,
                 label_visibility="collapsed"
             )
             st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
             if st.button("Start session", use_container_width=True):
-                if selected_machine == "— Wählen Sie eine Pfeuffer-Maschine aus —":
+                if selected_machine == "— Wählen Sie eine Maschine aus —":
                     st.warning("Bitte wählen Sie eine Maschine aus, um fortzufahren.")
                 else:
                     with st.spinner("Maschinenkontext wird ermittelt…"):
 
                         machine_routing = "".join(selected_machine.split(" ")).lower()
                         logger.info(f"Setting machine context to {selected_machine} (routing: {machine_routing})")
-                        ok = set_machine_context(machine_routing, selected_machine) # Pass the original machine name for logging and for retrieval based on the original name(for query rephrasing)
+                        ok = set_machine_context(st.session_state.session_id, 
+                                                 machine_routing, 
+                                                 ) # Pass the original machine name for logging and for retrieval based on the original name(for query rephrasing)
                         logger.info(f"Set machine context response: {ok}")
                     if ok:
                         st.session_state.machine_context = selected_machine
@@ -724,19 +550,19 @@ else:
                     col1, col2, col3 = st.columns([1, 1, 4])
                     with col1:
                         if st.button("👍", key=f"thumbs_up_{idx}"):
-                            if rate_answer("right"):
+                            if rate_answer(st.session_state.session_id, "right"):
                                 st.success("Thanks for your feedback!")
                             else:
                                 st.error("Failed to submit rating")
                     with col2:
                         if st.button("👎", key=f"thumbs_down_{idx}"):
-                            if rate_answer("wrong"):
+                            if rate_answer(st.session_state.session_id, "wrong"):
                                 st.success("Thanks for your feedback!")
                             else:
                                 st.error("Failed to submit rating")
                     with col3:
                         if st.button("⚠️", key = f"maybe_{idx}"):
-                            if rate_answer("maybe"):
+                            if rate_answer(st.session_state.session_id, "maybe"):
                                 st.success("Thanks for your feedback!")
                             else:
                                 st.error("Failed to submit rating")
@@ -767,7 +593,9 @@ else:
                 
                 # Get response
                 with st.spinner("💭"):
-                    response = send_message(user_input, return_sources=show_sources)
+                    response = send_message(st.session_state.session_id, 
+                                            user_input,
+                                            return_sources=show_sources)
                 
                 if "error" in response:
                     st.error(response["error"])
