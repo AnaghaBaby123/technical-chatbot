@@ -1,0 +1,33 @@
+backend/text_processing/
+backend/cache/
+backend/logs/
+backend/__pycache__/
+backend/logs/
+backend/index/
+backend/qdrant_data/
+backend/qdrant_index/
+backend/reports/
+backend/Inputs/
+backend/lid.176.bin
+.venv/
+
+kubectl
+kubectl.sha256
+minikube_latest_amd64.deb
+
+backend.tar
+
+# Python
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+*.egg-info/
+**/.pytest_cache/
+
+
+# Environment & tooling
+.venv/
+.git/
+**/.DS_Store
+**/*.log
+
