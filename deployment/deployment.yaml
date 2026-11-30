@@ -1,0 +1,103 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chatbot #deployment name
+spec:
+  replicas: 1 # 1 replica of the pod will be created
+  selector:
+    matchLabels:
+      app: my-chatbot # pod name
+  template:
+    metadata:
+      labels:
+        app: my-chatbot
+    spec:
+      # single pod has 3 containers - frontend, backend and qdrant
+      containers:
+        - name: backend
+          image: docker.io/library/technical-chatbotcopy-backend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: QDRANT_HOST
+              value: "localhost"
+            - name: QDRANT_PORT
+              value: "6333"
+          volumeMounts: 
+           #volumeMounts tells the location of the volume inside the container. The mountPath is the path where the volume will be mounted inside the container.  
+        
+            - name: huggingface-cache-volume
+              mountPath: /root/.cache/huggingface
+
+            - name : app-storage
+              mountPath: /app/output
+
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+              nvidia.com/gpu: 1
+
+             
+        - name: qdrant
+          image: qdrant/qdrant:latest
+          ports:
+              - containerPort: 6333
+              - containerPort: 6334
+          volumeMounts:
+              - name: qdrant-data-volume
+                mountPath: /qdrant/storage
+          
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2"
+              memory: "4Gi"
+              
+
+        - name: frontend
+          image: docker.io/library/technical-chatbotcopy-frontend:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+              - containerPort: 8501
+          env:
+              - name: BACKEND_URL
+                value: "/api"
+              - name: BACKEND_INTERNAL_URL
+                value: "http://localhost:8000"
+              - name: PYTHONUNBUFFERED
+                value: "1"
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+                   
+      
+      
+      volumes: #at node level
+          # used PVC to store huggingface cache, qdrant data and app output
+          # We have automatic storgae class provisioning enabled in our kubernetes cluster. So, we don't need to create PV manually. PVC will automatically create PV for us.
+          - name: huggingface-cache-volume
+            persistentVolumeClaim:
+              claimName: huggingface-pvc
+           
+          - name: qdrant-data-volume
+            persistentVolumeClaim:
+              claimName: qdrant-pvc
+          
+          - name: app-storage
+            persistentVolumeClaim:
+              claimName: backend-pvc
