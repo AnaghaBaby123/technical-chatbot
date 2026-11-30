@@ -36,7 +36,7 @@ from transformers import GenerationConfig
 from huggingface_hub import login
 
 #hugging face token for downloading the models from hugging face hub
-login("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")
+login(HUGGINGFACE_TOKEN)
 
 # Setup logging
 logger = get_logger("main", "main.log")
