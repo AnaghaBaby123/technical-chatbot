@@ -20,21 +20,21 @@ spec:
           ports:
             - containerPort: 8000
           
-          StartupProbe:
+          startupProbe:
             httpGet: 
               path: /health/startup
               port: 8000
             failureThreshold: 30
             periodSeconds: 10
 
-          LivenessProbe:
+          livenessProbe:
             httpGet:
               path: /health/live
               port: 8000
             periodSeconds: 10
             failureThreshold: 3
           
-          ReadinessProbe:
+          readinessProbe:
             httpGet: 
               path: /health/ready
               port: 8000
