@@ -19,6 +19,28 @@ spec:
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8000
+          
+          StartupProbe:
+            httpGet: 
+              path: /health/startup
+              port: 8000
+            failureThreshold: 30
+            periodSeconds: 10
+
+          LivenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+          
+          ReadinessProbe:
+            httpGet: 
+              path: /health/ready
+              port: 8000
+            periodSeconds: 10
+            failureThreshold: 3
+
           env:
             - name: PYTHONUNBUFFERED
               value: "1"
@@ -26,9 +48,9 @@ spec:
               value: "localhost"
             - name: QDRANT_PORT
               value: "6333"
+
           volumeMounts: 
            #volumeMounts tells the location of the volume inside the container. The mountPath is the path where the volume will be mounted inside the container.  
-        
             - name: huggingface-cache-volume
               mountPath: /root/.cache/huggingface
 
