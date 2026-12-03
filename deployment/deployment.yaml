@@ -1,18 +1,21 @@
+# This file contains the deployment configuration for the backend, qdrant, and frontend components of the chatbot application. 
+# Each deployment is defined as a separate Kubernetes Deployment resource, allowing for independent scaling and management of each component.
+
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: chatbot #deployment name
+  name: backend #deployment name
 spec:
-  replicas: 1 # 1 replica of the pod will be created
+  replicas: 2 # 2 replicas of the pod will be created
   selector:
     matchLabels:
-      app: my-chatbot # pod name
+      app: chatbot-backend # pod name
   template:
     metadata:
       labels:
-        app: my-chatbot
+        app: chatbot-backend
     spec:
-      # single pod has 3 containers - frontend, backend and qdrant
+      # single pod has 1 container - backend
       containers:
         - name: backend
           image: docker.io/library/technical-chatbotcopy-backend:latest
@@ -71,13 +74,41 @@ spec:
               cpu: "2"
               memory: "4Gi"
               nvidia.com/gpu: 1
+  
+      volumes:
+        # at node level - same level as containers
+        # used PVC to store huggingface cache, qdrant data and app output
+        # We have automatic storgae class provisioning enabled in our kubernetes cluster. So, we don't need to create PV manually. PVC will automatically create PV for us.
+            
+        - name: huggingface-cache-volume
+          persistentVolumeClaim:
+            claimName: huggingface-pvc
 
-             
+        - name: app-storage
+          persistentVolumeClaim:
+            claimName: backend-pvc
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: qdrant
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: chatbot-qdrant
+  template:
+    metadata:
+      labels:
+        app: chatbot-qdrant
+    spec:
+      containers:
         - name: qdrant
           image: qdrant/qdrant:latest
           ports:
               - containerPort: 6333
-              - containerPort: 6334
           volumeMounts:
               - name: qdrant-data-volume
                 mountPath: /qdrant/storage
@@ -89,8 +120,29 @@ spec:
             limits:
               cpu: "2"
               memory: "4Gi"
+      volumes: 
+        - name: qdrant-data-volume
+          persistentVolumeClaim:
+            claimName: qdrant-pvc
               
+---
 
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: chatbot-frontend
+  template:
+    metadata:
+      labels:
+        app: chatbot-frontend
+    spec:
+      containers:
         - name: frontend
           image: docker.io/library/technical-chatbotcopy-frontend:latest
           imagePullPolicy: IfNotPresent
@@ -111,20 +163,7 @@ spec:
             limits:
               cpu: "500m"
               memory: "512Mi"
-                   
+                      
       
-      
-      volumes: #at node level
-          # used PVC to store huggingface cache, qdrant data and app output
-          # We have automatic storgae class provisioning enabled in our kubernetes cluster. So, we don't need to create PV manually. PVC will automatically create PV for us.
-          - name: huggingface-cache-volume
-            persistentVolumeClaim:
-              claimName: huggingface-pvc
-           
-          - name: qdrant-data-volume
-            persistentVolumeClaim:
-              claimName: qdrant-pvc
           
-          - name: app-storage
-            persistentVolumeClaim:
-              claimName: backend-pvc
+     
