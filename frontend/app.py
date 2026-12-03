@@ -7,20 +7,15 @@ import os
 import markdown
 import uuid
 
-# docker style
-# public API URL for browser-side usage (proxied by nginx)
-API_BASE_URL = os.getenv("BACKEND_URL", "/api")
-
-# internal URL used by server-side Python requests (must include scheme and host)
-BACKEND_INTERNAL_URL = os.getenv("BACKEND_INTERNAL_URL", "http://backend:8000")
-
-# local style
-# API_BASE_URL = os.getenv("BACKEND_URL", "http://localhost:8000")
-# BACKEND_INTERNAL_URL = os.getenv("BACKEND_INTERNAL_URL", "http://localhost:8000")
-
 #logging configuration
 from logger import get_logger
 logger = get_logger("frontend", "frontend.log")
+
+# docker style
+# public API URL for browser-side usage (proxied by nginx)
+API_BASE_URL = os.getenv("BACKEND_URL", "/api")
+# internal URL used by server-side Python requests (must include scheme and host)
+BACKEND_INTERNAL_URL = os.getenv("BACKEND_INTERNAL_URL", "http://backend:8000")
 
 # Page configuration
 st.set_page_config(
@@ -29,7 +24,6 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
-
 st.markdown("""
 <style>
     /* CSS Variables for Light Theme (Default) */
@@ -327,10 +321,9 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-# CONSTANTS
+# CONSTANTS and Intialization
 show_sources = True  
 show_metadata = True
-
 # Initialize session state
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -365,7 +358,6 @@ def send_message(session_id: str, message: str, return_sources: bool = True):
     except Exception as e:
         return {"error": str(e)}
 
-
 def rate_answer(session_id:str, rating: str):
     """Rate the last answer"""
     try:
@@ -380,7 +372,6 @@ def rate_answer(session_id:str, rating: str):
         return response.status_code == 200
     except:
         return False
-
 
 def clear_history(session_id: str):
     """Clear chat history on the server"""
@@ -415,7 +406,6 @@ def set_machine_context(session_id: str, machine: str):
 
 
 # Get list of available machines from the backend (doesnt need to pass session state id as it is not user specific)
-
 def get_machines():
     """Get list of available machines"""
     try:
@@ -453,6 +443,7 @@ with st.sidebar:
 #Include your machines here. For now, it's an empty list. You can populate it with actual machine names.
 MACHINES = ["General"] 
 
+# Frontend main loop
 if not st.session_state.get("machine_selected"):
         # ── Welcome / machine selection screen ──────────────────────────────
         st.markdown("""
