@@ -4,8 +4,6 @@ from text_processing import processDocument
 from vectorstore import QdrantRAGConfig, QdrantRAGSystem
 from logger import get_logger
 
-
-
 # importing other necessary python modules
 import torch.nn.functional as F
 import json
@@ -16,7 +14,6 @@ from dataclasses import dataclass
 import pandas as pd
 import torch
 from pathlib import Path
-import logging
 import threading
 import time
 import os
@@ -35,19 +32,19 @@ from transformers import BitsAndBytesConfig
 from transformers import GenerationConfig
 from huggingface_hub import login
 
+# Setup logging
+logger = get_logger("main", "main.log")
+
 #hugging face token for downloading the models from hugging face hub
 #login(token = "enter the token id here")
 
-# Setup logging
-logger = get_logger("main", "main.log")
 
 # loading the fasttext language detection model, which is already downloaded through dockerfile
 lang_model = fasttext.load_model("lid.176.ftz")
 
-
-# ============ Configuration ============
+# ---------------- RAG Configuration ----------------
 @dataclass
-class AdvancedRAGConfig:
+class RAGConfig:
 
     """
     RAG system constants and settings are defined here.
@@ -100,7 +97,7 @@ class AdvancedRAGConfig:
     def __post_init__(self):
         self.USE_GPU = torch.cuda.is_available()
 
-# ============ Index Cache Manager ============
+# ---------------- Index Cache Manager ----------------
 class IndexCacheManager:
 
     """
@@ -113,7 +110,6 @@ class IndexCacheManager:
         self.cache_dir = Path(cache_dir)
 
         self.manifest_file = self.cache_dir / f"index_manifest.json"
-        logger.info(f"IndexCacheManager initialized with cache directory: {self.cache_dir}")
         self.chunks_file = self.cache_dir / f"processed_chunks.json"
         logger.info(f"Processed chunks will be cached at: {self.chunks_file}")
 
@@ -284,6 +280,7 @@ class IndexCacheManager:
         self._save_manifest(files_info, config_hash)
 
 
+#------------ Chinese Ban Logits Processor -----------
 class ChineseBanLogitsProcessor(LogitsProcessor):
     """
     Bans ALL Chinese character tokens from generation.
@@ -458,8 +455,8 @@ class ChineseBanLogitsProcessor(LogitsProcessor):
         return scores
 
 
-# ============ Reranking System Qwen3 ============
-class DocumentReranker:
+# ---------------- Reranking System ----------------
+class Reranker:
     """Rerank retrieved documents using Qwen3-Reranker (LLM-based, yes/no logit scoring)"""
 
     def __init__(self, model_name, max_length):
@@ -575,8 +572,8 @@ Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n
 
         doc_scores = list(zip(documents, scores))
 
-        for doc, score in sorted(doc_scores, key=lambda x: x[1], reverse=True):
-            logger.info(f"Score: {score:.4f} for document: {doc.page_content[:100]}...")
+        # for doc, score in sorted(doc_scores, key=lambda x: x[1], reverse=True):
+        #     logger.info(f"Score: {score:.4f} for document: {doc.page_content[:100]}...")
 
 
         threshold = 0.5
@@ -632,7 +629,7 @@ Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n
         logger.info(f"Reranker GPU memory reserved:  {torch.cuda.memory_reserved() / 1e9:.2f} GB")
 
 
-# ============ Monitoring and Evaluation ============
+# ----------------Monitoring and Evaluation ------------
 class RAGMonitor:
     """Monitor and evaluate RAG system performance"""
 
@@ -731,7 +728,8 @@ class RAGMonitor:
         return self.report
 
 
-class SimpleChatHistory:
+#---------------------- Chat History Management -----------
+class ChatHistory:
     """Chat history that stores Q&A pairs and tracks machine context."""
 
     def __init__(self):
@@ -802,17 +800,14 @@ class SimpleChatHistory:
         self.current_machine_context.pop(session_id, None)
         self.pending_question.pop(session_id, None)
 
-        logger.info(f"Cleared chat history for session: {self.history},\n {self.current_machine_context},\n {self.pending_question}")
-
-        logger.info(f"Cleared chat history for session: {session_id}")
+        logger.info(f"History: {self.history}")
 
        
+# ---------------- Main Advanced RAG System ----------------
+class RAG:
+    """RAG system with intent routing, machine context memory, and index caching"""
 
-# ============ Main Advanced RAG System ============
-class AdvancedLangChainRAG:
-    """Advanced RAG system with intent routing, machine context memory, and index caching"""
-
-    def __init__(self, config: AdvancedRAGConfig):
+    def __init__(self, config: RAGConfig):
         
         self.config = config
         self.processor = None
@@ -824,7 +819,7 @@ class AdvancedLangChainRAG:
 
         # Index cache manager
         self.cache_manager = IndexCacheManager(config.CACHE_DIR)
-        self.chat_sessions = SimpleChatHistory()
+        self.chat_sessions = ChatHistory()
 
         # Main document vectorstore and retriever
         self.vectorstore = None
@@ -957,9 +952,9 @@ class AdvancedLangChainRAG:
                 pipeline_kwargs["device"] = pipeline_device_arg
 
             pipe = pipeline("text-generation", **pipeline_kwargs)
-            logger.info("pipeline generation config:")
-            for k, v in pipe.model.generation_config.to_dict().items():
-                logger.info(f"{k}: {v}")
+            # logger.info("pipeline generation config:")
+            # for k, v in pipe.model.generation_config.to_dict().items():
+            #     logger.info(f"{k}: {v}")
 
             try:
                 pipe_device = getattr(pipe, "device", None)
@@ -985,7 +980,7 @@ class AdvancedLangChainRAG:
         """Lazy load reranker only when needed"""
         if self.reranker is None:
             torch.cuda.empty_cache()  # clear cache first
-            self.reranker = DocumentReranker(self.config.RERANKER_MODEL_ID, self.config.RERANK_MAXLENGTH)
+            self.reranker = Reranker(self.config.RERANKER_MODEL_ID, self.config.RERANK_MAXLENGTH)
             logger.info("Reranker loaded")
 
     def load_embedtokenizer(self):
@@ -1030,7 +1025,7 @@ class AdvancedLangChainRAG:
 
     def unload_llm(self):
         """Delete cached pipeline and free GPU memory."""
-        logger.info("unloading")
+        logger.info("unloading LLM instance and freeing GPU memory")
         with self._llm_lock:
             if self.llm_instance is None:
                 return
@@ -1557,101 +1552,4 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
         self.initialize_llm(model_id)
         logger.info("All systems initialized and ready for queries!")
 
-def main():
-    """Main function demonstrating the enhanced RAG system"""
 
-    ## Configure system, you can adjust these settings as needed
-
-    config = AdvancedRAGConfig(
-        USE_HYBRID_SEARCH=True,
-        USE_RERANKING=False,
-        ENABLE_MONITORING=True,
-        USE_8BIT= True,
-        USE_4BIT= False,
-
-    )
-
-    # Path to your main technical documents folder
-    documents_folder = "/home/anagha/bot_sample/app/backend/dataset"
-
-    # # Initialize RAG system
-    rag = AdvancedLangChainRAG(config)
-
-    # # Run pipeline
-    force_rebuild = False
-
-    rag.run_bot(
-        force_rebuild = force_rebuild,
-        documents_folder = documents_folder,
-        model_id = rag.config.LLM_MODEL_ID
-    )
-
-    
-    
-    ## --------------- LIVE RAG SYSTEM INTERACTION -----------------
-
-
-    logger.info("\n" + "="*80)
-    logger.info("  ADVANCED RAG SYSTEM WITH DOCUMENT HANDLER SUPPORT")
-    logger.info("="*80)
-
-    while True:
-        try:
-            machine = [str(input(f" Optional - specify machine context (or press Enter to skip): ").strip())] # want it in list format
-            
-            user_q = input(f"\n Your question: ").strip()
-
-            if not user_q:
-                continue
-
-            if user_q.lower() == 'quit':
-                logger.info("\nGoodbye! See you next time.")
-                break
-
-            if user_q.lower() == 'clear':
-                rag.clear_history()
-
-                continue
-
-            response = rag._rag_query(user_q, True, time.time(), machine)
-
-            intent_display = response.get('intent', 'unknown')
-            machine_display = response.get('machine_context', '')
-            if response.get('awaiting_clarification'):
-                intent_display += " (awaiting machine name)"
-
-            logger.info(f"\n[Intent: {intent_display}] "
-                  f"[Machine: {machine_display or 'None'}] "
-                  f"[RAG: {'Yes' if response.get('used_rag', True) else 'No'}] "
-                  f"[Time: {response['latency']:.2f}s]"
-                  f"[Language: {response.get('query_language', 'unknown')}]")
-            logger.info("-" * 80)
-            logger.info(f"\n{response['answer']}")
-           
-
-            if response.get('sources'):
-                logger.info(f"\n Sources ({len(response['sources'])} documents):")
-                logger.info("-" * 80)
-                for i, src in enumerate(response['sources'], 1):
-                    metadata = src['metadata']
-                    chunk_id = metadata.get('chunk_index', 'N/A')
-                    score = metadata.get('rerank_score', 'N/A')
-                    logger.info(f"Source {i} (Chunk ID: {chunk_id}):")
-                    logger.info(f"Rerank Score: {score}")
-                    logger.info('**************************************')
-            rating = input("\nAnswer right or wrong? Press R for right and W for wrong (or Enter to skip): ").strip()
-            if rag.monitor and rating:
-                correctness = 'right' if rating.lower() == 'r' else 'wrong'
-                rag.monitor.update_last_entry_correctness(correctness)
-                logger.info(f"✓ Logged with correctness: {correctness}")
-
-        except KeyboardInterrupt:
-            logger.info("\n\nInterrupted. Goodbye!")
-            break
-        except Exception as e:
-            logger.error(f"Error processing query: {e}", exc_info=True)
-            logger.info(f"Sorry, an error occurred: {e}")
-
-
-if __name__ == "__main__":
-    main()

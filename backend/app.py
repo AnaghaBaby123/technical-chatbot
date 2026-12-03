@@ -8,7 +8,6 @@ from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
 from contextlib import asynccontextmanager
 import uvicorn
-import logging
 import time
 import os
 import asyncio
@@ -16,14 +15,14 @@ from starlette.concurrency import run_in_threadpool
 
 # importing python modules for the RAG system
 from backendcode import (
-    AdvancedRAGConfig,
-    AdvancedLangChainRAG
+    RAGConfig,
+    RAG
 )
 from logger import get_logger
 logger = get_logger("backend", "backend.log")
 
 # Global RAG instance
-rag_instance: Optional[AdvancedLangChainRAG] = None
+rag_instance: Optional[RAG] = None
 
 # ============ Concurrency Configuration ============
 
@@ -58,7 +57,6 @@ class ChatResponse(BaseModel):
     session_id: Optional[str] = None
 
 
-
 class RatingRequest(BaseModel):
     """Request model for rating an answer"""
     rating: str = Field(..., pattern="^(right|wrong|maybe)$", description="Rating: 'right' or 'wrong' or 'maybe'")
@@ -67,12 +65,6 @@ class RatingRequest(BaseModel):
 class ClearHistory(BaseModel):
     """Request model for clearing chat history"""
     session_id: str = Field(..., description="Session ID for the chat history to clear")
-
-
-class InitializeRequest(BaseModel):
-    """Request model for initializing the RAG system"""
-    documents_folder: str = Field(..., description="Path to documents folder")
-    force_rebuild: bool = Field(default=False, description="Force rebuild index")
 
 
 class MachineContextRequest(BaseModel):
@@ -85,7 +77,7 @@ class MachineContextRequest(BaseModel):
 # ============ Lifespan Management ============
 
 def initialize_rag_system(documents_folder: str,
-                          force_rebuild: bool) -> AdvancedLangChainRAG:
+                          force_rebuild: bool) -> RAG:
         """
         Initialize the RAG system with documents.
         This function can be called at startup or via API.
@@ -93,18 +85,18 @@ def initialize_rag_system(documents_folder: str,
        
         """
         global rag_instance
+        global rag_initialized
         
         #adjust these settings as needed
-        config = AdvancedRAGConfig(
-        USE_HYBRID_SEARCH=True,
-        USE_RERANKING=False, #set to False to accomodate vram requirements
-        ENABLE_MONITORING=True,
-
-        USE_8BIT= True, # set to True to use 8 bit quantization for LLM model
-        USE_4BIT= False, # 
-        )
+        config = RAGConfig(     
+            USE_HYBRID_SEARCH=True,
+            USE_RERANKING=False, #set to False to accomodate vram requirements
+            ENABLE_MONITORING=True,
+            USE_8BIT= True, # set to True to use 8 bit quantization for LLM model
+            USE_4BIT= False, # 
+            )
         
-        rag_instance = AdvancedLangChainRAG(config)
+        rag_instance = RAG(config)
 
       
         rag_instance.run_bot(
@@ -112,7 +104,8 @@ def initialize_rag_system(documents_folder: str,
         documents_folder= documents_folder,
         model_id = config.LLM_MODEL_ID
         )
-        
+
+        rag_initialized = True
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -121,9 +114,10 @@ async def lifespan(app: FastAPI):
     Initialize RAG system on startup if AUTO_INITIALIZE is enabled.
     """
     global rag_instance
-    
-    logger.info("Starting RAG API Server...")
-    
+    global rag_initialized
+    rag_initialized = False
+
+    logger.info("Starting RAG system...")
     # Auto-initialize if enabled and documents folder is configured
     if AUTO_INITIALIZE and os.path.exists(DEFAULT_DOCUMENTS_FOLDER):
         try:
@@ -137,23 +131,25 @@ async def lifespan(app: FastAPI):
             logger.info(f"LLM device: {rag_instance.get_llm_device()} | Using GPU: {rag_instance.is_llm_using_gpu()}")
         except Exception as e:
             logger.error(f"Auto-initialization failed: {e}")
-            logger.info("You can manually initialize via POST /initialize")
+            rag_initialized = False
     else:
         logger.info("Auto-initialization disabled or documents folder not found.")
-        logger.info("Initialize manually via POST /initialize endpoint")
+        rag_initialized = False
+        
     
     yield
     
     # Cleanup on shutdown
-    logger.info("Shutting down RAG API Server...")
+    logger.info("Shutting down RAG system...")
     if rag_instance:
         try:
             rag_instance.monitor.generate_and_write_report() # always write report before shutting down
             rag_instance.unload_llm()
             logger.info("LLM unloaded successfully")
-            
+            rag_initialized = False
         except Exception as e:
             logger.error(f"Error during shutdown: {e}")
+            rag_initialized = False
 
 
 # ============ FastAPI App ============
@@ -177,7 +173,7 @@ app.add_middleware(
 
 # ============ Helper Functions ============
 
-def get_rag_instance() -> AdvancedLangChainRAG:
+def get_rag_instance() -> RAG:
     """Get the RAG instance or raise an error if not initialized"""
     if rag_instance is None:
         raise HTTPException(
@@ -189,6 +185,7 @@ def get_rag_instance() -> AdvancedLangChainRAG:
 
 # ============ API Endpoints ============
 
+# Health Check Endpoints
 @app.get("/", tags=["Health"])
 async def root():
     """Root endpoint - health check"""
@@ -198,53 +195,34 @@ async def root():
         "version": "1.0.0"
     }
 
+@app.get("/health/ready")
+async def readiness_check():
 
-@app.get("/health", tags=["Health"])
-async def health_check():
-    """Health check endpoint"""
-    return {
-        "status": "healthy",
-        "rag_initialized": rag_instance is not None
-    }
+    if rag_initialized and rag_instance is not None:
+        return {"status": "ready"}
+
+    raise HTTPException(
+        status_code=503,
+        detail="RAG system is not ready"
+    )
+
+@app.get("/health/live")
+async def liveness():
+    return {"status": "alive"}
+
+@app.get("/health/startup")
+async def startup_check():
+
+    if rag_initialized:
+        return {"status": "started"}
+
+    raise HTTPException(
+        status_code=503,
+        detail="RAG system is still initializing"
+    )
 
 
-
-@app.post("/initialize", tags=["System"])
-async def initialize_system(request: InitializeRequest, background_tasks: BackgroundTasks):
-    """
-    Initialize or reinitialize the RAG system with documents.
-    This can take a while for large document sets.
-    """
-    global rag_instance
-    
-    # Validate documents folder exists
-    if not os.path.exists(request.documents_folder):
-        raise HTTPException(
-            status_code=400, 
-            detail=f"Documents folder not found: {request.documents_folder}"
-        )
-    
-    try:
-        logger.info(f"Initializing RAG system with documents from: {request.documents_folder}")
-        
-        initialize_rag_system(
-            documents_folder=request.documents_folder,
-            force_rebuild=request.force_rebuild
-        )
-        
-        chunk_count = len(rag_instance.processed_docs) if rag_instance.processed_docs else 0
-        
-        return {
-            "status": "success",
-            "message": "RAG system initialized successfully",
-            "chunk_count": chunk_count,
-            "documents_folder": request.documents_folder
-        }
-        
-    except Exception as e:
-        logger.error(f"Initialization failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Initialization failed: {str(e)}")
-
+# Chat Endpoint
 
 @app.post("/chat", response_model=ChatResponse, tags=["Chat"])
 async def chat(request: ChatRequest):
@@ -306,7 +284,6 @@ async def clear_history(request: ClearHistory):
     return {"status": "success", "message": "Chat history and context cleared"}
 
 
-
 @app.post("/machines/set_context", tags=["Context"])
 async def set_machine_context(request: MachineContextRequest):
     """Manually set the machine context"""
@@ -318,32 +295,6 @@ async def set_machine_context(request: MachineContextRequest):
         "machine_context": request.machine_name
     }
 
-
-
-
-@app.post("/rebuild", tags=["System"])
-async def rebuild_index(documents_folder: str, chunking_strategy: str = "customSection"):
-    """Force rebuild the document index"""
-    rag = get_rag_instance()
-    
-    try:
-        rag.run_pipeline(
-            documents_folder=documents_folder,
-            chunking_strategy=chunking_strategy,
-            force_rebuild=True
-        )
-        
-        doc_count = len(rag.processed_docs) if rag.processed_docs else 0
-        
-        return {
-            "status": "success",
-            "message": "Index rebuilt successfully",
-            "document_count": doc_count
-        }
-        
-    except Exception as e:
-        logger.error(f"Rebuild failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Rebuild failed: {str(e)}")
 
 
 
