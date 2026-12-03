@@ -17,6 +17,8 @@ minikube_latest_amd64.deb
 
 backend.tar
 
+hf-secret.env
+
 # Python
 **/__pycache__/
 **/*.pyc
