@@ -13,7 +13,7 @@ services:
     environment:
       - PYTHONUNBUFFERED=1
       - QDRANT_HOST=qdrant
-      - QDRANT_PORT=6333
+      - QDRANT_PORT=6333 #REST API port for Qdrant
     depends_on:
       - qdrant
     restart: always
@@ -24,7 +24,6 @@ services:
     container_name: qdrant
     ports:
       - "6333:6333"
-      - "6334:6334"
     volumes:
       - ./backend/qdrant_data:/qdrant/storage
     restart: always
