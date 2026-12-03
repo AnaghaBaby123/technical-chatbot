@@ -36,8 +36,7 @@ from huggingface_hub import login
 logger = get_logger("main", "main.log")
 
 #hugging face token for downloading the models from hugging face hub
-#login(token = "enter the token id here")
-
+login(token = os.getenv("HF_TOKEN", ""))
 
 # loading the fasttext language detection model, which is already downloaded through dockerfile
 lang_model = fasttext.load_model("lid.176.ftz")
