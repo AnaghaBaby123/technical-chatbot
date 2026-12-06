@@ -11,11 +11,8 @@ import uuid
 from logger import get_logger
 logger = get_logger("frontend", "frontend.log")
 
-# docker style
-# public API URL for browser-side usage (proxied by nginx)
-API_BASE_URL = os.getenv("BACKEND_URL", "/api")
-# internal URL used by server-side Python requests (must include scheme and host)
-BACKEND_INTERNAL_URL = os.getenv("BACKEND_INTERNAL_URL", "http://backend:8000")
+
+BACKEND_URL = os.getenv("BACKEND_URL")
 
 # Page configuration
 st.set_page_config(
@@ -341,12 +338,13 @@ def send_message(session_id: str, message: str, return_sources: bool = True):
     """Send a message to the API and get response"""
     try:
         response = requests.post(
-            f"{BACKEND_INTERNAL_URL}/chat",
+            f"{BACKEND_URL}/chat",
             json={"session_id": session_id,
                 "message": message, 
                 "return_sources": return_sources},
             timeout=120
         )
+       
         if response.status_code == 200:
             return response.json()
         else:
@@ -362,7 +360,7 @@ def rate_answer(session_id:str, rating: str):
     """Rate the last answer"""
     try:
         response = requests.post(
-            f"{BACKEND_INTERNAL_URL}/chat/rate",
+            f"{BACKEND_URL}/chat/rate",
             json={
                 "session_id": session_id,
                 "rating": rating
@@ -376,7 +374,7 @@ def rate_answer(session_id:str, rating: str):
 def clear_history(session_id: str):
     """Clear chat history on the server"""
     try:
-        response = requests.post(f"{BACKEND_INTERNAL_URL}/chat/clear", 
+        response = requests.post(f"{BACKEND_URL}/chat/clear", 
                                 json={
                                     "session_id": session_id
                                     },
@@ -390,8 +388,9 @@ def set_machine_context(session_id: str, machine: str):
     try:
         print("Session ID:", session_id, type(session_id))
         print("Machine:", machine, type(machine))
+        print("Backend URL:", BACKEND_URL)
         response = requests.post(
-            f"{BACKEND_INTERNAL_URL}/machines/set_context",
+            f"{BACKEND_URL}/machines/set_context",
             json={
                 "session_id": session_id,
                 "machine_name": machine
@@ -409,7 +408,7 @@ def set_machine_context(session_id: str, machine: str):
 def get_machines():
     """Get list of available machines"""
     try:
-        response = requests.get(f"{BACKEND_INTERNAL_URL}/machines", timeout=10)
+        response = requests.get(f"{BACKEND_URL}/machines", timeout=10)
         if response.status_code == 200:
             return response.json().get("machines", {})
         return {}

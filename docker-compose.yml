@@ -12,7 +12,7 @@ services:
       - ~/.cache/huggingface:/root/.cache/huggingface
     environment:
       - PYTHONUNBUFFERED=1
-      - QDRANT_HOST=qdrant
+      - QDRANT_HOST= localhost
       - QDRANT_PORT=6333 #REST API port for Qdrant
     depends_on:
       - qdrant

@@ -48,10 +48,7 @@ class QdrantRAGConfig:
     """Configuration for Qdrant-based RAG system"""
     
     # Qdrant settings
-    QDRANT_PATH: str = "/app/qdrant_data" 
     COLLECTION_NAME: str = "machine_manuals"
-    SERVER: bool = True  # True for REST API, False for local path
-
     # BGE-M3 settings
     EMBED_MODEL_ID: str = "BAAI/bge-m3"
     USE_FP16: bool = True
@@ -60,18 +57,13 @@ class QdrantRAGConfig:
     # Vector dimensions
     DENSE_VECTOR_SIZE: int = 1024
     
-    
     # Hybrid search weights
     DENSE_WEIGHT: float = 0.5
     SPARSE_WEIGHT: float = 0.5
-    
-
-    
+ 
     # Batch settings
     BATCH_SIZE: int = 32
-    
-  
-    
+
     # HNSW index parameters
     HNSW_M: int = 16
     HNSW_EF_CONSTRUCT: int = 100
@@ -259,17 +251,13 @@ class QdrantStoreManager:
     
     def _connect(self):
         """Establish connection to Qdrant"""
-        if self.config.QDRANT_PATH:
-            logger.info(f"Connecting to local Qdrant at: {self.config.QDRANT_PATH}")
-            self.client = QdrantClient(path=self.config.QDRANT_PATH)
-        else:
-            logger.info("Connecting to Qdrant via REST API")
-            if self.config.SERVER:
-                qdrant_host = os.getenv("QDRANT_HOST", "localhost")
-                qdrant_port = int(os.getenv("QDRANT_PORT", 6333))
-                logger.info(f"Connecting to Qdrant via REST at: "
+       
+        logger.info("Connecting to Qdrant via REST API - Server mode")
+        qdrant_host = os.getenv("QDRANT_HOST")
+        qdrant_port = int(os.getenv("QDRANT_PORT"))
+        logger.info(f"Connecting to Qdrant via REST at: "
                            f"{qdrant_host}:{qdrant_port}")
-                self.client = QdrantClient(
+        self.client = QdrantClient(
                     host=qdrant_host,
                     port=qdrant_port
                 )
@@ -285,7 +273,7 @@ class QdrantStoreManager:
             logger.error(f"Error checking collection: {e}")
             return False
     
-    def create_collection(self, recreate: bool = False):
+    def create_collection(self, recreate: bool):
         """
         Create collection with dense and sparse vector support.
         
@@ -532,7 +520,7 @@ class QdrantHybridRetriever:
         if machine:
             if isinstance(machine, str):
                 machine = [machine]
-            #machine.append('general') # to always add general section
+           
             machine_conditions = [
                 FieldCondition(
                     key="machine",
@@ -814,9 +802,10 @@ class QdrantDocumentIndexer:
     def index_documents(
         self,
         documents: List[Document],
+        force_reindex: bool,
         batch_size: int = None,
         show_progress: bool = True,
-        force_reindex: bool = False
+        
     ) -> int:
         """
         Index documents into Qdrant.
@@ -838,7 +827,6 @@ class QdrantDocumentIndexer:
             
             if existing_count > 0 and not force_reindex:
                 logger.info(f"✅ Collection already has {existing_count} documents. Skipping indexing.")
-                logger.info("Use force_reindex=True to re-index anyway.")
                 return existing_count
             elif existing_count > 0 and force_reindex:
                 logger.warning(f"⚠️ Force re-indexing: Deleting {existing_count} existing documents...")

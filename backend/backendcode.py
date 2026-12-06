@@ -1069,7 +1069,7 @@ class RAG:
             )
             self.qdrant_system = QdrantRAGSystem(qdrant_config)
             self.qdrant_system.initialize_collection(recreate = force_rebuild)
-            _ = self.qdrant_system.index_documents(documents, force_reindex=False)
+            _ = self.qdrant_system.index_documents(documents, force_reindex= force_rebuild)
             self.qdrant_system.get_stats()
             self.retriever = self.qdrant_system.retriever
 

@@ -1,8 +1,9 @@
 """
 FastAPI Backend for RAG System
+
 """
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict, Any
@@ -287,6 +288,7 @@ async def clear_history(request: ClearHistory):
 @app.post("/machines/set_context", tags=["Context"])
 async def set_machine_context(request: MachineContextRequest):
     """Manually set the machine context"""
+    print("Setting machine context:", request.machine_name, "for session:", request.session_id)
     rag = get_rag_instance()
     rag.set_machine_context(request.session_id, request.machine_name)
     

@@ -254,7 +254,7 @@ class processDocument:
                     result.append(current.strip())
                 current = part
             else:
-                current += part
+                current += part 
         
         if current:
             result.append(current.strip())
@@ -944,7 +944,7 @@ class processDocument:
                 logger.info(f"Found {sum(len(v) for v in files.values())} PDF files in {len(files)} folders.\n")
                 end_chunks = []
                 for folder, file_list in files.items():
-                    logger.info(f"\nProcessing folder: {folder}\n")
+                    logger.info(f"\n processing folder: {folder}\n")
                     folder_base = folder.split('/')[-1]
                     machine_context = ' '.join(folder_base.split()[:-1]).lower()  
                     access_control = folder.split()[-1]  
