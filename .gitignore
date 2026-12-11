@@ -14,8 +14,11 @@ backend/lid.176.bin
 kubectl
 kubectl.sha256
 minikube_latest_amd64.deb
+aws/
 
 backend.tar
+awscliv2.zip
+
 
 hf-secret.env
 
