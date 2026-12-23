@@ -10,13 +10,10 @@ langchain_classic==1.0.0
 langchain_community==0.4.1
 langchain_experimental==0.4.0
 langchain_huggingface==1.1.0
-
 langdetect==1.0.9
 pandas==2.3.3
 
 qdrant-client==1.16.1
-
-torch==2.9.1+cu128
 transformers>=4.45,<5
 tokenizers>=0.19,<1.0
 peft==0.8.2
@@ -24,7 +21,6 @@ transformers_stream_generator==0.0.5
 
 uvicorn==0.38.0
 tiktoken==0.7.0
-ragas==0.2.11
-bitsandbytes== 0.45.5
+#bitsandbytes== 0.45.5
 fasttext-wheel
-qwen-vl-utils
+

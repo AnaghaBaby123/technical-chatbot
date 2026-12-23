@@ -36,6 +36,9 @@ from huggingface_hub import login
 logger = get_logger("main", "main.log")
 
 #hugging face token for downloading the models from hugging face hub
+os.environ["HF_TOKEN"] = Path(
+    "/run/secrets/hf_token"
+).read_text().strip() # used docker secrets to store the hugging face token in a file and read it here. 
 login(token = os.getenv("HF_TOKEN", ""))
 
 # loading the fasttext language detection model, which is already downloaded through dockerfile
@@ -47,7 +50,8 @@ class RAGConfig:
 
     """
     RAG system constants and settings are defined here.
-    This includes model IDs, chunking parameters, retrieval settings, Qdrant connection info, LLM generation parameters, system settings, and feature flags.
+    This includes model IDs, chunking parameters, retrieval settings,
+    Qdrant connection info, LLM generation parameters, system settings, and feature flags.
     """
 
 
@@ -1270,7 +1274,7 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
                                         intent="document_query", used_rag=False)
 
         # Constant set to Public for now; can be extended to support other access levels in the future    
-        access_control = 'Public'
+        access_control = './dataset/General_public' # This is a placeholder for access control filtering
 
         detected_language = self.detect_language_fasttext(question)["language"]
 
@@ -1283,14 +1287,14 @@ REMEMBER: Your entire response MUST be in {lang_name} only.
                                     top_k=None,             # None → fully dynamic based on filtered count
                                     filter_machine = None,
                                     filter_access_control= access_control,
-                                    use_hybrid=True
+                                    use_hybrid=False
                                 )
 
         else:
             docs, filtered_size, prefetch_k, rrf_k, final_k  = self.retriever.search(
                                     query= question,
                                     top_k= None,             # None → fully dynamic based on filtered count
-                                    filter_machine = machine_context,
+                                    filter_machine = None,
                                     filter_access_control= access_control,
                                     use_hybrid=True
                                 )

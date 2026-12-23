@@ -15,6 +15,7 @@ kubectl
 kubectl.sha256
 minikube_latest_amd64.deb
 aws/
+secrets/
 
 backend.tar
 awscliv2.zip

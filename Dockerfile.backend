@@ -1,4 +1,9 @@
-FROM nvidia/cuda:12.8.0-runtime-ubuntu22.04
+
+# CPU implementation of the backend Dockerfile. 
+#For GPU support, you have to uncomment some lines.
+
+#FROM nvidia/cuda:12.8.0-runtime-ubuntu22.04
+FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -16,9 +21,20 @@ WORKDIR /app
 
 COPY backend/requirements.txt .
 
-RUN python3 -m pip install --upgrade pip setuptools wheel \
- && python3 -m pip install --no-cache-dir -r requirements.txt \
-      --extra-index-url https://download.pytorch.org/whl/cu128
+# Upgrade installation tools
+RUN python3 -m pip install --upgrade pip setuptools wheel
+
+# RUN python3 -m pip install --no-cache-dir \
+#     torch==2.9.1 \
+#     --index-url https://download.pytorch.org/whl/cu128
+
+# Install CPU-only PyTorch FIRST
+RUN python3 -m pip install --no-cache-dir \
+    torch==2.9.1 \
+    --index-url https://download.pytorch.org/whl/cpu
+
+# Install remaining application dependencies
+RUN python3 -m pip install --no-cache-dir -r requirements.txt
 
 # fastText model
 RUN curl -L -o lid.176.ftz \

@@ -3,6 +3,7 @@ from logger import get_logger
 
 # importing necessary modules
 import os
+import time
 from typing import Dict, List, Optional, Any, Tuple
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,24 +18,17 @@ from qdrant_client import QdrantClient, models
 from qdrant_client.http.models import (
     Distance,
     VectorParams,
-    SparseVectorParams,
-    SparseIndexParams,
     PointStruct,
-    SparseVector,
     Filter,
     FieldCondition,
     MatchValue,
     MatchAny,
-    Prefetch,
-    FusionQuery,
-    Fusion,
 )
 
 from pathlib import Path
 from langchain_core.documents import Document
-# BGE-M3 for embeddings
-from FlagEmbedding import BGEM3FlagModel
-# LangChain Document
+# Dense sentence embeddings
+from sentence_transformers import SentenceTransformer
 from langchain_core.documents import Document
 import torch
 
@@ -49,17 +43,13 @@ class QdrantRAGConfig:
     
     # Qdrant settings
     COLLECTION_NAME: str = "machine_manuals"
-    # BGE-M3 settings
-    EMBED_MODEL_ID: str = "BAAI/bge-m3"
-    USE_FP16: bool = True
-    MAX_PASSAGE_LENGTH: int = 8192
+    # Dense embedding model settings
+    EMBED_MODEL_ID: str = "BAAI/bge-small-en-v1.5"
+    MAX_PASSAGE_LENGTH: int = 512
     
     # Vector dimensions
-    DENSE_VECTOR_SIZE: int = 1024
-    
-    # Hybrid search weights
-    DENSE_WEIGHT: float = 0.5
-    SPARSE_WEIGHT: float = 0.5
+    DENSE_VECTOR_SIZE: int = 384
+
  
     # Batch settings
     BATCH_SIZE: int = 32
@@ -71,177 +61,94 @@ class QdrantRAGConfig:
     # Payload index settings
     CREATE_PAYLOAD_INDEXES: bool = True
 
-    # --- Dynamic retrieval sizing ---
-    RETRIEVAL_RATIO: float = 0.25   # fraction of filtered points to prefetch
-    RETRIEVAL_FLOOR_RATIO: float = 0.15           # min = 15% of filtered set
-    RETRIEVAL_CEILING_RATIO: float = 0.80         # max = 80% of filtered set
-    RETRIEVAL_ABS_MIN_K: int = 10                 # hard floor for tiny machines (seedcount=37)
-    RETRIEVAL_ABS_MAX_K: int = 300                # hard ceiling to avoid runaway costs
-    RRF_RATIO: float = 0.50
-    FINAL_K_RATIO: float = 0.50    # prefetch_k * ratio = final rerank window
-    MIN_FINAL_K: int = 10           # floor for final window
-    # --------------------------------
-    
-    
-    def get_dynamic_retrieval_k(self, filtered_size: int) -> Tuple[int, int]:
-        """
-        Compute (prefetch_k, final_k) based on the number of points
-        that actually match the routing filter — not the total collection size.
+    # Dynamic dense-retrieval sizing
+    RETRIEVAL_RATIO: float = 0.25
+    RETRIEVAL_FLOOR_RATIO: float = 0.15
+    RETRIEVAL_CEILING_RATIO: float = 0.80
+    RETRIEVAL_ABS_MIN_K: int = 10
+    RETRIEVAL_ABS_MAX_K: int = 300
 
-        prefetch_k  — candidates fed into RRF fusion per search arm
-        final_k     — window returned after deduplication / reranking
+    def get_dynamic_retrieval_k(self, filtered_size: int) -> int:
+        """Calculate the number of dense-search candidates from filtered size."""
+        if filtered_size <= 0:
+            return 0
 
-        
-        """
-        prefetch_k = int(filtered_size * self.RETRIEVAL_RATIO)
-        dynamic_floor   = max(self.RETRIEVAL_ABS_MIN_K,  int(filtered_size * self.RETRIEVAL_FLOOR_RATIO))
-        dynamic_ceiling = min(self.RETRIEVAL_ABS_MAX_K,  int(filtered_size * self.RETRIEVAL_CEILING_RATIO))
-
-        prefetch_k = max(dynamic_floor, min(prefetch_k, dynamic_ceiling))
+        desired_k = int(filtered_size * self.RETRIEVAL_RATIO)
+        floor_k = min(filtered_size, max(1, int(filtered_size * self.RETRIEVAL_FLOOR_RATIO)))
+        ceiling_k = min(
+            filtered_size,
+            self.RETRIEVAL_ABS_MAX_K,
+            max(1, int(filtered_size * self.RETRIEVAL_CEILING_RATIO)),
+        )
+        return max(floor_k, min(desired_k, ceiling_k))
 
 
-        # Step 2: rrf_k from prefetch_k, capped below prefetch_k
-        rrf_k = int(prefetch_k  * self.RRF_RATIO) # 50% . 0.25 dense + 0.25 sparse = 0.7 total fed into RRF
-        rrf_k = min(rrf_k, prefetch_k - 1)      # Qdrant hard constraint
-
-
-        final_k = int(rrf_k * self.FINAL_K_RATIO)
-        final_k = max(self.MIN_FINAL_K, final_k)
-        final_k = min(final_k, rrf_k - 1)           # ← hard cap: never >= rrf_k
-        
-        assert prefetch_k > rrf_k > final_k, (
-        f"Ordering violated: prefetch_k={prefetch_k} rrf_k={rrf_k} final_k={final_k}"
-            )
-
-        
-        return prefetch_k, rrf_k, final_k
 
 # ============ BGE-M3 Embedding Manager ============
-class BGEM3EmbeddingManager:
+class DenseEmbeddingManager:
     """
-    Manages BGE-M3 model for generating dense and sparse embeddings.
-    
-    BGE-M3 can generate three types of embeddings in a single pass:
-    1. Dense vectors (1024 dimensions) - for semantic similarity
-    2. Sparse vectors (lexical weights) - for keyword matching
-    3. ColBERT vectors - for fine-grained matching (optional)
+    Loads BAAI/bge-small-en-v1.5 and creates dense sentence embeddings only.
+    The model returns normalized 384-dimensional vectors.
     """
-    
+
     def __init__(self, config: QdrantRAGConfig):
         self.config = config
         self.model = None
         self._load_model()
-    
+
     def _load_model(self):
-        """Load BGE-M3 model"""
-        logger.info(f"Loading BGE-M3 model: {self.config.EMBED_MODEL_ID}")
-        
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
-        logger.info(f"vector is using device: {device}")
-        
-        self.model = BGEM3FlagModel(
+        logger.info("Loading dense embedding model: %s", self.config.EMBED_MODEL_ID)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        logger.info("Embedding model is using device: %s", device)
+
+        start = time.time()
+        self.model = SentenceTransformer(
             self.config.EMBED_MODEL_ID,
-            use_fp16=self.config.USE_FP16 and device == device,
-            device=device
+            device=device,
         )
-        
-        logger.info("BGE-M3 model loaded successfully")
-    
+        self.model.max_seq_length = self.config.MAX_PASSAGE_LENGTH
+
+        logger.info(
+            "Dense embedding model loaded in %.2f seconds",
+            time.time() - start,
+        )
+
     def encode(
         self,
         texts: List[str],
-        return_dense: bool = True,
-        return_sparse: bool = True,
-        return_colbert: bool = False,
         batch_size: int = 32,
-        max_length: int = 8192
-    ) -> Dict[str, Any]:
-        """
-        Encode texts to get dense and sparse embeddings.
-        
-        Args:
-            texts: List of texts to encode
-            return_dense: Whether to return dense vectors
-            return_sparse: Whether to return sparse vectors
-            return_colbert: Whether to return ColBERT vectors
-            batch_size: Batch size for encoding
-            max_length: Maximum token length
-        
-        Returns:
-            Dictionary with:
-            - 'dense_vecs': numpy array of shape (n, 1024) if return_dense
-            - 'lexical_weights': list of dicts {token_id: weight} if return_sparse
-            - 'colbert_vecs': list of numpy arrays if return_colbert
-        """
-        output = self.model.encode(
+        show_progress_bar: bool = False,
+    ) -> np.ndarray:
+        """Encode a batch of texts into normalized dense vectors."""
+        if not texts:
+            return np.empty((0, self.config.DENSE_VECTOR_SIZE), dtype=np.float32)
+
+        vectors = self.model.encode(
             texts,
-            return_dense=return_dense,
-            return_sparse=return_sparse,
-            return_colbert_vecs=return_colbert,
             batch_size=batch_size,
-            max_length=max_length
+            show_progress_bar=show_progress_bar,
+            convert_to_numpy=True,
+            normalize_embeddings=True,
         )
-        
-        return output
-    
-    def encode_single(
-        self,
-        text: str,
-        return_dense: bool = True,
-        return_sparse: bool = True
-    ) -> Tuple[Optional[np.ndarray], Optional[Dict[int, float]]]:
-        """
-        Encode a single text and return dense and sparse vectors.
-        
-        Returns:
-            Tuple of (dense_vector, sparse_dict)
-            - dense_vector: numpy array of shape (1024,)
-            - sparse_dict: {token_id: weight} for non-zero weights
-        """
-        output = self.encode(
-            [text],
-            return_dense=return_dense,
-            return_sparse=return_sparse,
-            return_colbert=False,
-            batch_size=1
-        )
-        
-        dense_vec = output['dense_vecs'][0] if return_dense else None
-        sparse_dict = output['lexical_weights'][0] if return_sparse else None
-        
-        return dense_vec, sparse_dict
-    
-    def convert_sparse_to_qdrant(
-        self,
-        lexical_weights: Dict
-    ) -> Tuple[List[int], List[float]]:
-        """
-        Convert BGE-M3 lexical weights to Qdrant sparse vector format.
-        
-        BGE-M3 returns: {token_id: weight, ...}
-        Qdrant needs: SparseVector(indices=[...], values=[...])
-        
-        Args:
-            lexical_weights: Dictionary of {token_id: weight}
-        
-        Returns:
-            Tuple of (indices, values) for Qdrant SparseVector
-        """
-        indices = [int(token_id) for token_id in lexical_weights.keys()]
-        values = [float(weight) for weight in lexical_weights.values()]
-        
-        # Sort by indices for consistency
-        sorted_pairs = sorted(zip(indices, values), key=lambda x: x[0])
-        indices = [p[0] for p in sorted_pairs]
-        values = [p[1] for p in sorted_pairs]
-        
-        return indices, values
+        vectors = np.asarray(vectors, dtype=np.float32)
+
+        if vectors.ndim != 2 or vectors.shape[1] != self.config.DENSE_VECTOR_SIZE:
+            raise ValueError(
+                f"Expected embeddings with shape (n, {self.config.DENSE_VECTOR_SIZE}), "
+                f"received {vectors.shape}"
+            )
+
+        return vectors
+
+    def encode_single(self, text: str) -> np.ndarray:
+        """Encode one query into a normalized dense vector."""
+        return self.encode([text], batch_size=1)[0]
 
 
 # ============ Qdrant Store Manager ============
 class QdrantStoreManager:
     """
-    Manages Qdrant vector store with hybrid search capabilities.
+    Manages a Qdrant vector store containing dense vectors only.
     """
     
     def __init__(self, config: QdrantRAGConfig):
@@ -275,7 +182,7 @@ class QdrantStoreManager:
     
     def create_collection(self, recreate: bool):
         """
-        Create collection with dense and sparse vector support.
+        Create collection with dense vector support only.
         
         Args:
             recreate: If True, delete existing collection and create new one
@@ -304,13 +211,7 @@ class QdrantStoreManager:
                 )
             },
             
-            sparse_vectors_config={
-                "sparse": SparseVectorParams(
-                    index=SparseIndexParams(
-                        on_disk=False,
-                    )
-                )
-            },
+
             
             optimizers_config=models.OptimizersConfigDiff(
                 indexing_threshold=20000,
@@ -331,21 +232,13 @@ class QdrantStoreManager:
             field_schema=models.PayloadSchemaType.KEYWORD
         )
         
-        self.client.create_payload_index(
-            collection_name=self.config.COLLECTION_NAME,
-            field_name="language",
-            field_schema=models.PayloadSchemaType.KEYWORD
-        )
+      
         self.client.create_payload_index(
             collection_name=self.config.COLLECTION_NAME,
             field_name="access_control",
             field_schema=models.PayloadSchemaType.KEYWORD
         )
-        self.client.create_payload_index(
-            collection_name=self.config.COLLECTION_NAME,
-            field_name="table_id",
-            field_schema=models.PayloadSchemaType.KEYWORD,  # table_id is a string/keyword
-        )
+       
         
         logger.info("Payload indexes created")
     
@@ -386,157 +279,111 @@ class QdrantStoreManager:
             return None
 
 
-# ============ Hybrid Retriever with Qdrant ============
-class QdrantHybridRetriever:
+# ============ Dense Retriever with Qdrant ============
+class QdrantRetriever:
     """
-    Hybrid retriever combining dense and sparse search with RRF fusion.
-    
-    Uses Qdrant's prefetch + fusion API for efficient hybrid search:
-    1. Dense search (semantic similarity)
-    2. Sparse search (keyword matching)
-    3. RRF fusion to combine results
+    Dense-only retriever using BAAI/bge-small-en-v1.5 and Qdrant.
+    The class name is retained for compatibility with existing imports.
+    """
 
-    prefetch_k and final_k are computed dynamically from the number of
-    points that survive the routing filter — not the total collection size.
-    This gives tighter, more accurate candidate windows per machine/language.
-    """
-    
     def __init__(
         self,
         store_manager: QdrantStoreManager,
-        embedding_manager: BGEM3EmbeddingManager,
-        config: QdrantRAGConfig
-        ):
+        embedding_manager: DenseEmbeddingManager,
+        config: QdrantRAGConfig,
+    ):
         self.store = store_manager
         self.embeddings = embedding_manager
         self.config = config
 
-    # ------------------------------------------------------------------
-    # Public interface
-    # ------------------------------------------------------------------
-
     def search(
         self,
         query: str,
-        top_k: int = None,
+        top_k: Optional[int] = None,
         filter_machine: Optional[str] = None,
         filter_access_control: Optional[str] = None,
-        use_hybrid: bool = True
-        ) -> List[Document]:
+        use_hybrid: bool = False,
+    ):
         """
-        Perform hybrid search combining dense and sparse retrieval.
+        Perform dense vector search.
 
-        prefetch_k is derived from the number of points that match the
-        routing filter (post-routing size), so it automatically adapts to
-        how many chunks belong to the requested machine/language combination.
-
-        Args:
-            query: Search query
-            top_k: Explicit override for final result count.
-                   When None, final_k is derived dynamically.
-            filter_machine: Optional machine name filter
-            filter_language: Optional language filter
-            filter_access_control: Optional access control filter
-            use_hybrid: Whether to use hybrid search or dense only
-
-        Returns:
-            List of Document objects with content and metadata
+        `use_hybrid` is accepted but ignored for compatibility: this
+        implementation always performs dense-only retrieval.
         """
-        # Build filter first so we can count matching points
         filter_conditions = self._build_filter(
-            filter_machine, filter_access_control
+            filter_machine,
+            filter_access_control,
         )
 
-        # Count points that survive routing — this is the key insight:
-        # size AFTER filtering is what matters, not the full collection size.
-        filtered_size = self._get_filtered_count(filter_conditions)
-        prefetch_k, rrf_k, dynamic_final_k = self.config.get_dynamic_retrieval_k(filtered_size)
-        final_k = dynamic_final_k
+        filtered_size = self.get_filtered_count(filter_conditions)
+        retrieval_k = (
+            min(top_k, filtered_size)
+            if top_k is not None
+            else self.config.get_dynamic_retrieval_k(filtered_size)
+        )
+        retrieval_k = max(1, retrieval_k)
 
         logger.info(
-            "search() — filtered_size=%d  prefetch_k=%d rrf_k =%d final_k=%d  query=%r",
-            filtered_size, prefetch_k, rrf_k, final_k, query
-        )
-
-        # Encode query
-        dense_vec, sparse_weights = self.embeddings.encode_single(
+            "Dense search — filtered_size=%d retrieval_k=%d query=%r",
+            filtered_size,
+            retrieval_k,
             query,
-            return_dense=True,
-            return_sparse=True
         )
 
-        if use_hybrid:
-            logger.info(f"using hybrid search")
-            documents = self._hybrid_search(
-                dense_vec=dense_vec,
-                sparse_weights=sparse_weights,
-                prefetch_limit=prefetch_k,
-                rrf_k = rrf_k,
-                filter_conditions=filter_conditions
-            )
-        else:
-            logger.info(f"using dense search")
-            documents = self._dense_search(dense_vec, prefetch_k, filter_conditions) # dense retrieveal using prefetch limit
-            
-        
-        return documents, filtered_size, prefetch_k, rrf_k, final_k 
+        dense_vec = self.embeddings.encode_single(query)
+        documents = self._dense_search(
+            dense_vec=dense_vec,
+            top_k=retrieval_k,
+            filter_conditions=filter_conditions,
+        )
 
-    # ------------------------------------------------------------------
-    # Filter helpers
-    # ------------------------------------------------------------------
+        logger.info("Dense search retrieved %d documents", len(documents))
 
-    def _get_filtered_count(self, filter_conditions: Optional[Filter]) -> int:
-        """
-        Return the number of points that match the routing filter.
+        # Keep the original five-value return structure to reduce changes
+        # required in code that consumes this retriever.
+        return documents, filtered_size, retrieval_k, retrieval_k, retrieval_k
 
-        Uses Qdrant's count() with exact=False for an approximate answer
-        in O(1) time — negligible overhead before the actual search.
-        Falls back to collection count if the call fails.
-        """
+    def get_filtered_count(self, filter_conditions: Optional[Filter]) -> int:
+        """Count points matching the metadata filter."""
         try:
             result = self.store.client.count(
                 collection_name=self.config.COLLECTION_NAME,
                 count_filter=filter_conditions,
-                exact=False   # approximate is fine for sizing
+                exact=False,
             )
             count = result.count
             logger.info("Filtered point count (approximate): %d", count)
-            return count if count > 0 else 1   # avoid zero-division in ratio
-        except Exception as e:
-            logger.warning(
-                "Could not get filtered count (%s) — using fallback collection count ", e
-            )
-            
-            return self.store.client.get_collection(self.config.COLLECTION_NAME).points_count
+            return count
+        except Exception as exc:
+            logger.warning("Could not get filtered count: %s", exc)
+            info = self.store.client.get_collection(self.config.COLLECTION_NAME)
+            return info.points_count or 0
 
     def _build_filter(
         self,
-        machine: List[str],
-        access_control: Optional[str]
-        ) -> Optional[Filter]:
-
+        machine: Optional[List[str]],
+        access_control: Optional[str],
+    ) -> Optional[Filter]:
         must_conditions = []
 
         if machine:
             if isinstance(machine, str):
                 machine = [machine]
-           
+
             machine_conditions = [
                 FieldCondition(
                     key="machine",
-                    match=MatchValue(value = value.lower())
+                    match=MatchValue(value=value.lower()),
                 )
                 for value in machine
             ]
             must_conditions.append(Filter(should=machine_conditions))
 
-        
-
         if access_control:
             must_conditions.append(
                 FieldCondition(
                     key="access_control",
-                    match=MatchValue(value=access_control.lower())
+                    match=MatchValue(value=access_control.lower()),
                 )
             )
 
@@ -546,203 +393,35 @@ class QdrantHybridRetriever:
 
         return None
 
-    def filter_has_matches(self, filter_conditions) -> bool:
-        probe = self.store.client.scroll(
-            collection_name=self.config.COLLECTION_NAME,
-            filter=filter_conditions,
-            limit=1,
-            with_payload=False,
-            with_vectors=False
-        )
-        return len(probe[0]) > 0
-
-    # ------------------------------------------------------------------
-    # Core search methods
-    # ------------------------------------------------------------------
-
-    def _hybrid_search(
-        self,
-        dense_vec: np.ndarray,
-        sparse_weights: Dict,
-        prefetch_limit: int,
-        rrf_k : int,
-        filter_conditions: Optional[Filter]
-        ) -> List[Document]:
-        """
-        Hybrid search: dense + sparse prefetch → RRF fusion.
-
-        prefetch_limit and final_top_k are computed by the caller from
-        the post-routing filtered count, so they are always proportional
-        to the actual candidate pool size.
-        """
-        sparse_indices, sparse_values = self.embeddings.convert_sparse_to_qdrant(
-            sparse_weights
-        )
-
-        def _run_query(with_filter: Optional[Filter]):
-            logger.info(f"rrf k {rrf_k}")
-            return self.store.client.query_points(
-                collection_name=self.config.COLLECTION_NAME,
-                prefetch=[
-                    Prefetch(
-                        query=dense_vec.tolist(),
-                        using="dense",
-                        limit=prefetch_limit,
-                        filter=with_filter
-                    ),
-                    Prefetch(
-                        query=SparseVector(
-                            indices=sparse_indices,
-                            values=sparse_values
-                        ),
-                        using="sparse",
-                        limit=prefetch_limit,
-                        filter=with_filter
-                    )
-                ],
-                query=FusionQuery(fusion=Fusion.RRF),
-                limit= rrf_k,       # fetch generously, then slice after dedup
-                query_filter=with_filter,
-                with_payload=True,
-                with_vectors=False
-            )
-
-        results = _run_query(filter_conditions)
-
-        if not results.points:
-            logger.warning(
-                "Filtered search returned 0 points — falling back to full collection"
-            )
-            results = _run_query(None)
-
-        logger.info("Qdrant search returned %d raw points", len(results.points))
-
-        # comvert, Add table links → deduplicate 
-        documents = self._results_to_documents(results.points)
-        logger.info(f'retriever chunk ids : len - {len(documents)}')
-        for doc in documents:
-            logger.info(doc.metadata['chunk_index'])
-        return documents
-
     def _dense_search(
         self,
         dense_vec: np.ndarray,
         top_k: int,
-        filter_conditions: Optional[Filter]
-    ) -> List:
-        """Perform dense-only search"""
-        def _run_query(with_filter: Optional[Filter]):
-            return self.store.client.query_points(
-                        collection_name=self.config.COLLECTION_NAME,
-                            query=dense_vec.tolist(),
-                            using="dense",
-                            limit=top_k,
-                            query_filter=filter_conditions,
-                            with_payload=True,
-                            with_vectors=False
-                        )
-
-        results = _run_query(filter_conditions)
-
-        if not results.points:
-            logger.warning(
-                "Filtered search returned 0 points — falling back to full collection"
-            )
-            results = _run_query(None)
-
-        logger.info("Qdrant search returned %d raw points", len(results.points))
-        documents = self._results_to_documents(results.points)
-
-        return documents
-    def _sparse_search(
-        self,
-        sparse_weights: Dict,
-        top_k: int,
-        filter_conditions: Optional[Filter]
-    ) -> List:
-        """Perform sparse-only search"""
-        sparse_indices, sparse_values = self.embeddings.convert_sparse_to_qdrant(
-            sparse_weights
-        )
-        
+        filter_conditions: Optional[Filter],
+    ) -> List[Document]:
+        """Perform dense-only nearest-neighbour search."""
         results = self.store.client.query_points(
             collection_name=self.config.COLLECTION_NAME,
-            query=SparseVector(
-                indices=sparse_indices,
-                values=sparse_values
-            ),
-            using="sparse",
+            query=dense_vec.tolist(),
+            using="dense",
             limit=top_k,
             query_filter=filter_conditions,
             with_payload=True,
-            with_vectors=False
+            with_vectors=False,
         )
-        
-        return results.points
 
-    # ------------------------------------------------------------------
-    # Post-processing
-    # ------------------------------------------------------------------
+        # Do not silently bypass access-control or machine filters.
+        if not results.points and filter_conditions is not None:
+            logger.warning("No points matched the supplied filters.")
+            return []
 
-    def _deduplicate_by_chunkids(self, documents: List[Document]) -> List[Document]:
-        """
-        Remove duplicates based on chunk index.
-        
-        Useful when the same chunk appears multiple times due to
-        different search strategies (dense vs sparse).
-        """
-        seen_sources: Dict[int, Document] = {}
-        unique_docs = []
-        logger.info(f"Number of docs before deduplication {len(documents)}")
-        chunk_ids = []
-        for doc in documents:
-            chunk_idx = doc.metadata.get('chunk_index', -1)
-            chunk_ids.append(chunk_idx)
-            if chunk_idx not in seen_sources:
-                seen_sources[chunk_idx] = doc
-                unique_docs.append(doc)
-            else:
-                # Keep the chunk with the highest score
-                existing_score = seen_sources[chunk_idx].metadata.get('qdrant_score', 0)
-                new_score = doc.metadata.get('qdrant_score', 0)
-                    
-                if new_score > existing_score:
-                    idx = unique_docs.index(seen_sources[chunk_idx])
-                    unique_docs[idx] = doc
-                    seen_sources[chunk_idx] = doc
-        
-        logger.info(f"chunk index: \n {chunk_ids}")
-        logger.info(f"Number of docs after deduplication {len(unique_docs)}")
-        return unique_docs
+        logger.info("Qdrant dense search returned %d raw points", len(results.points))
+        return self._results_to_documents(results.points)
+
+
+   
+
   
-
-
-    def fetch_table_chunks(self, table_ids: list[str]) -> list[dict]:
-        scroll_filter = Filter(
-            must=[FieldCondition(key="table_id", match=MatchAny(any=table_ids))]
-        )
-        
-        all_results = []
-        offset = None                        # Qdrant uses point-ID cursor
-
-        while True:
-            batch, next_offset = self.store.client.scroll(
-                collection_name=self.config.COLLECTION_NAME,
-                scroll_filter=scroll_filter,
-                limit=100,                   # page size
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
-            )
-            all_results.extend(batch)
-
-            if next_offset is None:          # no more pages
-                break
-            offset = next_offset
-
-        logger.info(f"fetch_table_chunks: fetched {len(all_results)} chunks for {len(table_ids)} table_ids")
-        return all_results
-
     def _results_to_documents(self, results: List) -> List[Document]:
         """Convert Qdrant results to LangChain Documents, then deduplicate"""
         documents = []
@@ -770,7 +449,7 @@ class QdrantHybridRetriever:
 
         logger.info(f"Intial documents : {len(documents)}") 
        
-        return self._deduplicate_by_chunkids(documents)
+        return documents
     
     def invoke(self, query: str) -> List[Document]:
         """LangChain-compatible interface"""
@@ -784,7 +463,7 @@ class QdrantDocumentIndexer:
     
     Process:
     1. Takes processed document chunks
-    2. Generates dense and sparse embeddings using BGE-M3
+    2. Generates dense embeddings using the configured sentence-transformer model
     3. Creates Qdrant points with all data
     4. Uploads to Qdrant in batches
     """
@@ -792,7 +471,7 @@ class QdrantDocumentIndexer:
     def __init__(
         self,
         store_manager: QdrantStoreManager,
-        embedding_manager: BGEM3EmbeddingManager,
+        embedding_manager: DenseEmbeddingManager,
         config: QdrantRAGConfig
     ):
         self.store = store_manager
@@ -848,22 +527,16 @@ class QdrantDocumentIndexer:
             batch_docs = documents[i:i + batch_size]
             texts = [doc.page_content for doc in batch_docs]
             
-            embeddings = self.embeddings.encode(
+            dense_embeddings = self.embeddings.encode(
                 texts,
-                return_dense=True,
-                return_sparse=True,
-                return_colbert=False,
-                batch_size=batch_size
+                batch_size=batch_size,
             )
             
             points = []
             for j, doc in enumerate(batch_docs):
                 point_id = str(uuid.uuid4())
-                dense_vec = embeddings['dense_vecs'][j]
-                sparse_weights = embeddings['lexical_weights'][j]
-                sparse_indices, sparse_values = self.embeddings.convert_sparse_to_qdrant(
-                    sparse_weights
-                )
+                dense_vec = dense_embeddings[j]
+                
                 
                 payload = {
                     "content": doc.page_content,
@@ -885,10 +558,7 @@ class QdrantDocumentIndexer:
                     id=point_id,
                     vector={
                         "dense": dense_vec.tolist(),
-                        "sparse": SparseVector(
-                            indices=sparse_indices,
-                            values=sparse_values
-                        )
+                       
                     },
                     payload=payload
                 )
@@ -912,14 +582,14 @@ class QdrantDocumentIndexer:
 # ============ Integration with Your Existing RAG System ============
 class QdrantRAGSystem:
     """
-    Complete RAG system using Qdrant with BGE-M3 hybrid search.
+    Complete RAG system using Qdrant with dense-only sentence embeddings.
     """
     
     def __init__(self, config: QdrantRAGConfig = None):
         self.config = config or QdrantRAGConfig()
-        self.embeddings = BGEM3EmbeddingManager(self.config)
+        self.embeddings = DenseEmbeddingManager(self.config)
         self.store = QdrantStoreManager(self.config)
-        self.retriever = QdrantHybridRetriever(
+        self.retriever = QdrantRetriever(
             self.store, self.embeddings, self.config
         )
         self.indexer = QdrantDocumentIndexer(
@@ -929,7 +599,7 @@ class QdrantRAGSystem:
         
         logger.info("Qdrant RAG System initialized")
     
-    def initialize_collection(self, recreate: bool = False):
+    def initialize_collection(self, recreate):
         """Create or recreate the collection"""
         self.store.create_collection(recreate=recreate)
     

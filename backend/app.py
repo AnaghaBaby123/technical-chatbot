@@ -35,7 +35,7 @@ request_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
 # ============ Configuration ============
 
 AUTO_INITIALIZE = True #always intialise the rag instance - load the model and the chunks, so ready to chat.
-FORCE_REBUILD = False # to rerun document chunking, indexing from scratch
+FORCE_REBUILD = False # to rerun document chunking, indexing from scratch, set To TRUE
 DEFAULT_DOCUMENTS_FOLDER = "./dataset"
 
 
@@ -93,7 +93,7 @@ def initialize_rag_system(documents_folder: str,
             USE_HYBRID_SEARCH=True,
             USE_RERANKING=False, #set to False to accomodate vram requirements
             ENABLE_MONITORING=True,
-            USE_8BIT= True, # set to True to use 8 bit quantization for LLM model
+            USE_8BIT= False, # set to True to use 8 bit quantization for LLM model
             USE_4BIT= False, # 
             )
         
