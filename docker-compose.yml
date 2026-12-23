@@ -7,13 +7,28 @@ services:
     expose:
       - "8000"
     volumes:
-      - ./backend/cache:/app/cache
-      - ./backend/dataset:/app/dataset
-      - ~/.cache/huggingface:/root/.cache/huggingface
+      - type: volume
+        source: backend_cache
+        target: /app/output/cache
+
+      - type: volume
+        source: backend_reports
+        target: /app/output/reports
+
+      - type: bind
+        source: ./backend/dataset
+        target: /app/dataset
+
+      - type: volume
+        source: huggingface_cache
+        target: /root/.cache/huggingface
     environment:
       - PYTHONUNBUFFERED=1
-      - QDRANT_HOST= localhost
+      - QDRANT_HOST=qdrant #Host for Qdrant
       - QDRANT_PORT=6333 #REST API port for Qdrant
+    
+    secrets:
+      - hf_token
     depends_on:
       - qdrant
     restart: always
@@ -22,24 +37,34 @@ services:
   qdrant:
     image: qdrant/qdrant:latest
     container_name: qdrant
-    ports:
-      - "6333:6333"
+    expose:
+      - "6333"
     volumes:
-      - ./backend/qdrant_data:/qdrant/storage
+      - type: volume
+        source: qdrant_storage
+        target: /qdrant/storage
     restart: always
+  
   frontend:
     build:
       context: .
       dockerfile: Dockerfile.frontend
     container_name: frontend
-    expose:
-      - "8501"
+    ports:
+      - "8501:8501"
     depends_on:
       - backend
     environment:
-      - BACKEND_URL=/api
-      - BACKEND_INTERNAL_URL=http://backend:8000
+      - BACKEND_URL=http://backend:8000
       - PYTHONUNBUFFERED=1
     restart: always
 
+volumes:
+  backend_cache:
+  backend_reports:
+  qdrant_storage:
+  huggingface_cache:
 
+secrets:
+  hf_token:
+    file: ./secrets/hf-token.txt
